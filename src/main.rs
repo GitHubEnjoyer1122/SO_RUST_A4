@@ -11,9 +11,9 @@ use core::panic::PanicInfo;
 // ===========================================================================
 
 /// A "global variable box". Rust refuses to let you change a plain `static`,
-/// so we wrap the value in this box. It is only safe because the kernel runs
-/// one thing at a time (no interrupts yet). Revisit this when you add
-/// timer interrupts for the preemptive scheduler (requirement 3).
+/// so we wrap the value in this box. This is only safe because we make sure
+/// that the timer interrupt cannot fire while kernel data is being changed
+/// (see `without_interrupts` below).
 struct Global<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Global<T> {}
 
@@ -46,11 +46,40 @@ fn outb(port: u16, value: u8) {
     }
 }
 
-/// There is no clock or setTimeout yet, so "waiting" means looping.
+/// A tiny pause some old hardware needs between two port writes.
+fn io_wait() {
+    outb(0x80, 0);
+}
+
+/// Crude delay for the boot animation (before the timer is useful).
 fn busy_wait(loops: u64) {
     for _ in 0..loops {
         core::hint::spin_loop();
     }
+}
+
+/// Stop the CPU until the next interrupt arrives (saves power, never spins).
+fn halt() {
+    unsafe { asm!("hlt", options(nomem, nostack)) };
+}
+
+fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
+    flags & (1 << 9) != 0 // bit 9 of the CPU flags = "interrupts allowed"
+}
+
+/// Run `f` with the timer switched off, so that no thread switch can happen in
+/// the middle. Think of it as `lock; do the work; unlock` around shared data.
+/// (cli = "clear interrupt flag", sti = "set interrupt flag")
+fn without_interrupts<R>(f: impl FnOnce() -> R) -> R {
+    let was_on = interrupts_enabled();
+    unsafe { asm!("cli", options(nostack)) };
+    let result = f();
+    if was_on {
+        unsafe { asm!("sti", options(nostack)) };
+    }
+    result
 }
 
 // ===========================================================================
@@ -212,22 +241,49 @@ impl fmt::Write for Console {
 
 static CONSOLE: Global<Console> = Global::new(Console::new());
 
+// Every function below that touches CONSOLE switches the timer off first.
+// Otherwise a thread switch in the middle of a print would garble the screen.
+
 fn _print(args: fmt::Arguments) {
-    let _ = CONSOLE.get().write_fmt(args);
+    without_interrupts(|| {
+        let _ = CONSOLE.get().write_fmt(args);
+    });
+}
+
+/// Print with a temporary color, then go back to the old color.
+fn _print_color(color: u8, args: fmt::Arguments) {
+    without_interrupts(|| {
+        let c = CONSOLE.get();
+        let old = c.color;
+        c.color = color;
+        let _ = c.write_fmt(args);
+        c.color = old;
+    });
 }
 
 /// Change the color used by the next print!/println! (same color byte as before).
 fn set_color(color: u8) {
-    CONSOLE.get().color = color;
+    without_interrupts(|| CONSOLE.get().color = color);
+}
+
+/// Print one raw byte (also CP437 characters such as box and block symbols).
+fn print_raw(byte: u8) {
+    without_interrupts(|| {
+        let c = CONSOLE.get();
+        c.write_byte(byte);
+        c.update_cursor();
+    });
 }
 
 /// Wipe the screen and put the cursor back at the top-left corner.
 fn clear_console() {
-    let c = CONSOLE.get();
-    clear(0x07);
-    c.row = 0;
-    c.col = 0;
-    c.update_cursor();
+    without_interrupts(|| {
+        let c = CONSOLE.get();
+        clear(0x07);
+        c.row = 0;
+        c.col = 0;
+        c.update_cursor();
+    });
 }
 
 macro_rules! print {
@@ -237,6 +293,13 @@ macro_rules! print {
 macro_rules! println {
     () => (print!("\n"));
     ($($arg:tt)*) => (print!("{}\n", format_args!($($arg)*)));
+}
+
+/// println with a color: cprintln!(0x0B, "hello {}", 5);
+macro_rules! cprintln {
+    ($color:expr, $($arg:tt)*) => (
+        _print_color($color, format_args!("{}\n", format_args!($($arg)*)))
+    );
 }
 
 // ===========================================================================
@@ -369,18 +432,199 @@ fn reboot() -> ! {
     while inb(KBD_STATUS) & 0x02 != 0 {} // wait until it can take a command
     outb(KBD_STATUS, 0xFE);
     loop {
-        core::hint::spin_loop();
+        halt();
     }
 }
 
 // ===========================================================================
-// PART 3: threads (requirement 2)
+// PART 3: interrupts + timer (requirement 3, the new part)
+// ===========================================================================
+// An "interrupt" is the hardware tapping the CPU on the shoulder: "stop what
+// you are doing and run this function now". The timer chip (the PIT) taps the
+// CPU 100 times per second. That tap lets the OS take the CPU away from a
+// thread that never gives it up = preemption.
+
+const TICK_HZ: u32 = 100; // timer ticks per second (1 tick = 10 ms)
+const TIME_SLICE_TICKS: u32 = 50; // a thread may run 50 ticks = 500 ms in a row (long, so a human can watch)
+
+const VECTOR_TIMER: u64 = 32; // timer interrupt number (after remapping)
+const VECTOR_YIELD: u64 = 0x30; // our own "I give up the CPU" interrupt
+
+/// One entry of the Interrupt Descriptor Table (IDT): "when interrupt number N
+/// happens, jump to this address". Like a router table: event number -> handler.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16, // which code segment the handler runs in
+    ist: u8,
+    type_attr: u8, // 0x8E = present, ring 0, interrupt gate
+    offset_mid: u16,
+    offset_high: u32,
+    zero: u32,
+}
+
+const NO_ENTRY: IdtEntry =
+    IdtEntry { offset_low: 0, selector: 0, ist: 0, type_attr: 0, offset_mid: 0, offset_high: 0, zero: 0 };
+
+static IDT: Global<[IdtEntry; 256]> = Global::new([NO_ENTRY; 256]);
+
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+/// The code and stack segment numbers the CPU is using right now.
+fn segment_selectors() -> (u16, u16) {
+    let cs: u16;
+    let ss: u16;
+    unsafe {
+        asm!("mov {0:x}, cs", "mov {1:x}, ss", out(reg) cs, out(reg) ss,
+             options(nomem, nostack, preserves_flags));
+    }
+    (cs, ss)
+}
+
+fn set_gate(vector: usize, handler: u64) {
+    let (cs, _) = segment_selectors();
+    IDT.get()[vector] = IdtEntry {
+        offset_low: handler as u16,
+        selector: cs,
+        ist: 0,
+        type_attr: 0x8E,
+        offset_mid: (handler >> 16) as u16,
+        offset_high: (handler >> 32) as u32,
+        zero: 0,
+    };
+}
+
+// The interrupt entry points. When an interrupt happens the CPU saves only a
+// few registers. These stubs save ALL the registers on the current thread's
+// stack, ask Rust (`interrupt_dispatch`) which thread should run next, switch
+// to that thread's stack, restore ITS registers and `iretq` - which jumps back
+// into that thread exactly where it was interrupted. That stack swap is the
+// context switch.
+global_asm!(
+    r#"
+    .macro PUSH_ALL
+        push rax
+        push rbx
+        push rcx
+        push rdx
+        push rsi
+        push rdi
+        push rbp
+        push r8
+        push r9
+        push r10
+        push r11
+        push r12
+        push r13
+        push r14
+        push r15
+    .endm
+
+    .macro POP_ALL
+        pop r15
+        pop r14
+        pop r13
+        pop r12
+        pop r11
+        pop r10
+        pop r9
+        pop r8
+        pop rbp
+        pop rdi
+        pop rsi
+        pop rdx
+        pop rcx
+        pop rbx
+        pop rax
+    .endm
+
+    .macro SWITCH_STUB name, vec
+        .global \name
+        \name:
+            PUSH_ALL
+            mov rdi, \vec
+            mov rsi, rsp
+            call interrupt_dispatch
+            mov rsp, rax
+            POP_ALL
+            iretq
+    .endm
+
+    SWITCH_STUB isr_timer, 32
+    SWITCH_STUB isr_yield, 48
+    SWITCH_STUB isr_exc6, 6
+    SWITCH_STUB isr_exc8, 8
+    SWITCH_STUB isr_exc13, 13
+    SWITCH_STUB isr_exc14, 14
+    "#
+);
+
+unsafe extern "C" {
+    fn isr_timer();
+    fn isr_yield();
+    fn isr_exc6();
+    fn isr_exc8();
+    fn isr_exc13();
+    fn isr_exc14();
+}
+
+fn idt_init() {
+    set_gate(6, isr_exc6 as *const () as usize as u64);
+    set_gate(8, isr_exc8 as *const () as usize as u64);
+    set_gate(13, isr_exc13 as *const () as usize as u64);
+    set_gate(14, isr_exc14 as *const () as usize as u64);
+    set_gate(VECTOR_TIMER as usize, isr_timer as *const () as usize as u64);
+    set_gate(VECTOR_YIELD as usize, isr_yield as *const () as usize as u64);
+
+    let pointer = IdtPointer {
+        limit: (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16,
+        base: IDT.get().as_ptr() as u64,
+    };
+    unsafe { asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags)) };
+}
+
+/// The PIC chip forwards hardware interrupts to the CPU. By default it uses
+/// numbers that clash with CPU errors, so we move them to 32..47, and mask
+/// everything except IRQ0 (the timer). The keyboard stays "polled".
+fn pic_init() {
+    outb(0x20, 0x11); io_wait(); // start setup of the master PIC
+    outb(0xA0, 0x11); io_wait(); // start setup of the slave PIC
+    outb(0x21, 32); io_wait(); // master: IRQ0..7  -> interrupts 32..39
+    outb(0xA1, 40); io_wait(); // slave:  IRQ8..15 -> interrupts 40..47
+    outb(0x21, 4); io_wait(); // master: "slave is connected on IRQ2"
+    outb(0xA1, 2); io_wait(); // slave: its connection number
+    outb(0x21, 0x01); io_wait(); // 8086 mode
+    outb(0xA1, 0x01); io_wait();
+    outb(0x21, 0b1111_1110); // master mask: only IRQ0 (timer) allowed
+    outb(0xA1, 0xFF); // slave mask: nothing
+}
+
+/// Program the timer chip (PIT) to fire `hz` times per second.
+fn pit_init(hz: u32) {
+    let divisor = (1_193_182 / hz) as u16; // the chip counts at 1.193182 MHz
+    outb(0x43, 0x36); // channel 0, repeating mode
+    outb(0x40, (divisor & 0xFF) as u8);
+    outb(0x40, (divisor >> 8) as u8);
+}
+
+fn enable_interrupts() {
+    unsafe { asm!("sti", options(nostack)) };
+}
+
+// ===========================================================================
+// PART 4: threads + preemptive scheduler (requirements 2 and 3)
 // ===========================================================================
 // A thread = its own stack + a saved stack pointer + a state label.
 // The "thread table" below is simply an array of these records.
 
 const MAX_THREADS: usize = 4;
-const STACK_SIZE: usize = 16 * 1024;
+const STACK_SIZE: usize = 32 * 1024;
+const FRAME_BYTES: u64 = 20 * 8; // 15 saved registers + 5 values the CPU saves
 
 /// The life cycle of a thread. `Free` just means "this slot is empty".
 #[derive(Clone, Copy, PartialEq)]
@@ -411,9 +655,10 @@ impl State {
 struct Thread {
     name: &'static str,
     state: State,
-    sp: u64,      // saved stack pointer while the thread is NOT running
-    wake_at: u64, // used when state == Waiting
-    entry: fn(),  // the function this thread runs
+    sp: u64,         // saved stack pointer while the thread is NOT running
+    wake_at: u64,    // used when state == Waiting (in timer ticks)
+    ticks_used: u64, // how many timer ticks this thread has had the CPU
+    entry: fn(),     // the function this thread runs
 }
 
 fn nothing() {}
@@ -423,6 +668,7 @@ const EMPTY_THREAD: Thread = Thread {
     state: State::Free,
     sp: 0,
     wake_at: 0,
+    ticks_used: 0,
     entry: nothing,
 };
 
@@ -430,59 +676,43 @@ const EMPTY_THREAD: Thread = Thread {
 #[repr(align(16))]
 struct Stack([u8; STACK_SIZE]);
 
-static STACKS: Global<[Stack; MAX_THREADS]> =
-    Global::new([const { Stack([0; STACK_SIZE]) }; MAX_THREADS]);
+const EMPTY_STACK: Stack = Stack([0; STACK_SIZE]);
+static STACKS: Global<[Stack; MAX_THREADS]> = Global::new([EMPTY_STACK; MAX_THREADS]);
 
 struct Scheduler {
     threads: [Thread; MAX_THREADS],
-    current: usize, // index of the thread that is running right now
-    tick: u64,      // "clock" that goes up by one on every schedule() call
-    verbose: bool,  // print every state change? (the demo turns this\ on)
+    current: usize,   // index of the thread that is running right now
+    tick: u64,        // the clock: goes up by one on every timer interrupt
+    slice_left: u32,  // ticks the running thread may still use
+    verbose: bool,    // print every state change? (the demos turn this on)
 }
 
 static SCHED: Global<Scheduler> = Global::new(Scheduler {
     threads: [EMPTY_THREAD; MAX_THREADS],
     current: 0,
     tick: 0,
+    slice_left: TIME_SLICE_TICKS,
     verbose: false,
 });
-
-// The context switch, written in assembly because Rust cannot express
-// "swap the stack pointer". It saves the registers a function must preserve,
-// stores the old stack pointer, loads the new one, restores registers and
-// `ret`urns - which lands in the *other* thread, exactly where it left off.
-global_asm!(
-    r#"
-    .global switch_context
-    switch_context:
-        push rbp
-        push rbx
-        push r12
-        push r13
-        push r14
-        push r15
-        mov [rdi], rsp
-        mov rsp, rsi
-        pop r15
-        pop r14
-        pop r13
-        pop r12
-        pop rbx
-        pop rbp
-        ret
-    "#
-);
-
-unsafe extern "C" {
-    /// `old_sp` = where to save the current stack pointer, `new_sp` = stack to switch to.
-    fn switch_context(old_sp: *mut u64, new_sp: u64);
-}
 
 /// Thread 0 is "the shell": the code that is already running when the kernel starts.
 fn sched_init() {
     let s = SCHED.get();
-    s.threads[0] = Thread { name: "shell", state: State::Running, sp: 0, wake_at: 0, entry: nothing };
+    s.threads[0] = Thread {
+        name: "shell",
+        state: State::Running,
+        sp: 0,
+        wake_at: 0,
+        ticks_used: 0,
+        entry: nothing,
+    };
     s.current = 0;
+}
+
+/// Read the clock. `read_volatile` so the compiler re-reads it every time
+/// (the timer interrupt changes it behind the compiler's back).
+fn ticks() -> u64 {
+    unsafe { core::ptr::read_volatile(&SCHED.get().tick) }
 }
 
 /// Change a thread's state. In verbose mode, print the change (not for the shell,
@@ -492,11 +722,13 @@ fn set_state(id: usize, new: State) {
     let old = s.threads[id].state;
     s.threads[id].state = new;
     if s.verbose && id != 0 {
-        set_color(0x0E); // yellow
-        println!("  [sched] {:<8} {} -> {}", s.threads[id].name, old.name(), new.name());
-        set_color(0x07);
-        busy_wait(2_000_000); // slow down so a human can read it
+        let name = s.threads[id].name;
+        cprintln!(0x0E, "  [sched] {:<8} {} -> {}", name, old.name(), new.name());
     }
+}
+
+fn state_of(id: usize) -> State {
+    SCHED.get().threads[id].state
 }
 
 /// First function every new thread runs. It calls the thread's own function and
@@ -510,130 +742,213 @@ extern "C" fn thread_start() -> ! {
     exit_current()
 }
 
-/// Create a thread: pick a free slot, prepare a fake "saved" stack so the first
-/// switch into it starts `thread_start`, then move New -> Ready.
+/// Create a thread: pick a free slot and build a fake "interrupted" state on its
+/// stack, so that the first time the scheduler switches to it, `iretq` jumps
+/// into `thread_start`. Then New -> Ready.
 fn spawn(name: &'static str, entry: fn()) -> Option<usize> {
-    let s = SCHED.get();
-    let id = (1..MAX_THREADS)
-        .find(|&i| matches!(s.threads[i].state, State::Free | State::Terminated))?;
+    without_interrupts(|| -> Option<usize> {
+        let id = {
+            let s = SCHED.get();
+            (1..MAX_THREADS).find(|&i| matches!(s.threads[i].state, State::Free | State::Terminated))?
+        };
+        let (cs, ss) = segment_selectors();
 
-    let stack_top = STACKS.get()[id].0.as_ptr() as u64 + STACK_SIZE as u64;
-    let sp = stack_top - 64; // 6 registers + return address + 1 spare slot
-    unsafe {
-        let slots = sp as *mut u64;
-        for i in 0..6 {
-            slots.add(i).write(0); // r15 r14 r13 r12 rbx rbp start at 0
+        let stack_top = STACKS.get()[id].0.as_ptr() as u64 + STACK_SIZE as u64;
+        let frame = stack_top - FRAME_BYTES;
+        let words = frame as *mut u64;
+        unsafe {
+            for i in 0..15 {
+                words.add(i).write(0); // r15 ... rax start at 0
+            }
+            words.add(15).write(thread_start as *const () as usize as u64); // rip: where to start
+            words.add(16).write(cs as u64); // code segment
+            words.add(17).write(0x202); // flags: bit 9 = interrupts ON for the thread
+            words.add(18).write(frame - 8); // the thread's own stack pointer
+            words.add(19).write(ss as u64); // stack segment
+            ((frame - 8) as *mut u64).write(0); // fake return address for thread_start
         }
-        slots.add(6).write(thread_start as *const () as usize as u64); // `ret` jumps here
-        slots.add(7).write(0); // fake return address for thread_start
-    }
 
-    s.threads[id] = Thread { name, state: State::New, sp, wake_at: 0, entry };
-    if s.verbose {
-        set_color(0x0E);
-        println!("  [sched] {:<8} created ({})", name, State::New.name());
-        set_color(0x07);
-    }
-    set_state(id, State::Ready);
-    Some(id)
+        SCHED.get().threads[id] =
+            Thread { name, state: State::New, sp: frame, wake_at: 0, ticks_used: 0, entry };
+        set_state(id, State::Ready); // logs "NEW -> READY" in verbose mode
+        Some(id)
+    })
 }
 
-/// The scheduler: pick the next Ready thread (round robin = take turns in order)
-/// and switch to it. The caller must already have changed its own state.
-fn schedule() {
-    let (old_sp, new_sp) = loop {
-        let s = SCHED.get();
-        s.tick += 1;
-
-        // wake up sleepers whose time has come
-        for i in 0..MAX_THREADS {
-            if s.threads[i].state == State::Waiting && s.tick >= s.threads[i].wake_at {
-                set_state(i, State::Ready);
-            }
-        }
-
-        // round robin: look at the threads after the current one, wrapping around;
-        // the current thread itself is checked last
-        let cur = s.current;
-        let next = (1..=MAX_THREADS)
-            .map(|off| (cur + off) % MAX_THREADS)
-            .find(|&i| s.threads[i].state == State::Ready);
-
-        match next {
-            Some(n) if n == cur => {
-                set_state(cur, State::Running); // nobody else wants the CPU
-                return;
-            }
-            Some(n) => {
-                set_state(n, State::Running);
-                let s = SCHED.get();
-                s.current = n;
-                break (&mut s.threads[cur].sp as *mut u64, s.threads[n].sp);
-            }
-            None => busy_wait(100_000), // everyone sleeps: idle until someone wakes
-        }
-    };
-    // No reference into SCHED is alive here, which is what we need before switching.
-    unsafe { switch_context(old_sp, new_sp) };
-}
-
-/// Give up the CPU voluntarily (Running -> Ready) and let someone else run.
+/// Give up the CPU voluntarily: trigger our own interrupt (number 0x30). The
+/// scheduler then marks this thread Ready and runs somebody else.
 fn yield_now() {
-    let cur = SCHED.get().current;
-    set_state(cur, State::Ready);
-    schedule();
+    unsafe { asm!("int 0x30") };
 }
 
-/// Sleep for `ticks` scheduler rounds (Running -> Waiting -> Ready -> Running).
-fn sleep(ticks: u64) {
-    let cur = SCHED.get().current;
-    SCHED.get().threads[cur].wake_at = SCHED.get().tick + ticks;
-    set_state(cur, State::Waiting);
-    schedule();
-}
-
-/// Finish the current thread for good.
-fn exit_current() -> ! {
-    let cur = SCHED.get().current;
-    set_state(cur, State::Terminated);
-    schedule();
-    loop {
-        core::hint::spin_loop(); // never reached: a terminated thread is never picked again
-    }
-}
-
-// --- the two demo threads: different jobs ----------------------------------
-
-/// Thread A: counts in steps of 10, yielding after every step.
-fn worker_counter() {
-    for i in 1..=3u32 {
-        println!("    [counter] step {}/3 -> count = {}", i, i * 10);
+/// Sleep for `ticks` timer ticks (Running -> Waiting -> Ready -> Running).
+fn sleep(ticks_to_sleep: u64) {
+    let cur = without_interrupts(|| {
+        let cur = SCHED.get().current;
+        SCHED.get().threads[cur].wake_at = SCHED.get().tick + ticks_to_sleep;
+        set_state(cur, State::Waiting);
+        cur
+    });
+    while without_interrupts(|| state_of(cur)) == State::Waiting {
         yield_now();
     }
 }
 
-/// Thread B: adds up squares, and goes to sleep (Waiting) once in the middle.
-fn worker_squares() {
-    let mut sum = 0u32;
-    for i in 1..=3u32 {
-        sum += i * i;
-        println!("    [squares] {}^2 added -> sum = {}", i, sum);
-        if i == 2 {
-            println!("    [squares] going to sleep for 3 rounds");
-            sleep(3);
-        } else {
-            yield_now();
+/// Finish the current thread for good.
+fn exit_current() -> ! {
+    without_interrupts(|| {
+        let cur = SCHED.get().current;
+        set_state(cur, State::Terminated);
+    });
+    loop {
+        yield_now(); // a terminated thread is never picked again
+    }
+}
+
+/// The scheduler (Round Robin = take turns in order). It runs INSIDE an
+/// interrupt: `saved_sp` points at the registers of the thread that was just
+/// interrupted, and the value we return is the stack of the thread to run next.
+///   timer = true  -> the timer ticked: update the clock, wake sleepers, and
+///                    take the CPU away if the time slice is used up (PREEMPTION)
+///   timer = false -> the thread called yield_now() itself
+fn schedule_from_interrupt(saved_sp: u64, timer: bool) -> u64 {
+    let cur = SCHED.get().current;
+    SCHED.get().threads[cur].sp = saved_sp;
+
+    if timer {
+        SCHED.get().tick += 1;
+        let now = SCHED.get().tick;
+        if state_of(cur) == State::Running {
+            SCHED.get().threads[cur].ticks_used += 1;
+        }
+        // wake up sleepers whose time has come
+        for i in 0..MAX_THREADS {
+            let t = SCHED.get().threads[i];
+            if t.state == State::Waiting && now >= t.wake_at {
+                set_state(i, State::Ready);
+            }
+        }
+        let s = SCHED.get();
+        if s.slice_left > 0 {
+            s.slice_left -= 1;
+        }
+        if s.threads[cur].state == State::Running && s.slice_left > 0 {
+            return saved_sp; // still has time left: no switch
+        }
+    }
+
+    // Look for ANOTHER thread that is ready, starting after the current one.
+    let other = {
+        let s = SCHED.get();
+        (1..MAX_THREADS).map(|off| (cur + off) % MAX_THREADS).find(|&i| s.threads[i].state == State::Ready)
+    };
+
+    match other {
+        Some(next) => {
+            if state_of(cur) == State::Running {
+                set_state(cur, State::Ready); // took the CPU away (or it yielded)
+            }
+            set_state(next, State::Running);
+            let s = SCHED.get();
+            s.current = next;
+            s.slice_left = TIME_SLICE_TICKS;
+            s.threads[next].sp
+        }
+        None => {
+            // Nobody else wants the CPU: the current thread simply continues.
+            if state_of(cur) == State::Ready {
+                set_state(cur, State::Running); // it was just woken up
+            }
+            SCHED.get().slice_left = TIME_SLICE_TICKS;
+            saved_sp
         }
     }
 }
 
-fn any_demo_thread_alive() -> bool {
-    let s = SCHED.get();
-    (1..MAX_THREADS).any(|i| matches!(s.threads[i].state, State::New | State::Ready | State::Running | State::Waiting))
+/// Called from the assembly stubs. Returns the stack pointer to continue with.
+#[unsafe(no_mangle)]
+extern "C" fn interrupt_dispatch(vector: u64, saved_sp: u64) -> u64 {
+    match vector {
+        VECTOR_TIMER => {
+            outb(0x20, 0x20); // tell the PIC "I handled it", or it never ticks again
+            schedule_from_interrupt(saved_sp, true)
+        }
+        VECTOR_YIELD => schedule_from_interrupt(saved_sp, false),
+        _ => cpu_exception(vector, saved_sp),
+    }
+}
+
+/// The CPU itself reported an error (bad instruction, bad memory access, ...).
+fn cpu_exception(vector: u64, saved_sp: u64) -> ! {
+    let base = saved_sp as *const u64;
+    // exceptions 8, 10-14 and 17 push an extra "error code" before the saved rip
+    let (err, rip) = if matches!(vector, 8 | 10 | 11 | 12 | 13 | 14 | 17) {
+        unsafe { (base.add(15).read(), base.add(16).read()) }
+    } else {
+        unsafe { (0, base.add(15).read()) }
+    };
+    cprintln!(0x4F, " CPU EXCEPTION {} err={:#x} rip={:#x} ", vector, err, rip);
+    loop {
+        halt();
+    }
+}
+
+// --- demo threads -----------------------------------------------------------
+
+/// Thread A of the "demo": two steps, sleeping 1 second in between.
+/// (Kept short on purpose, so the whole demo fits on one screen.)
+fn worker_counter() {
+    println!("    [counter] step 1 -> count = 10");
+    sleep(100); // 1.0 s
+    println!("    [counter] step 2 -> count = 20");
+}
+
+/// Thread B of the "demo": a different job (sums squares), sleeping 1.7 seconds.
+fn worker_squares() {
+    println!("    [squares] 1^2 added -> sum = 1");
+    sleep(170); // 1.7 s
+    println!("    [squares] 2^2 added -> sum = 5");
+}
+
+const HOG_ROUNDS: u32 = 4;
+const HOG_PRINT_EVERY: u64 = 25; // ticks (250 ms)
+
+/// A CPU-hungry thread. It NEVER calls yield_now() or sleep(). It only
+/// busy-loops and prints a line every few ticks. If the screen shows A, B and C
+/// taking turns anyway, it is the timer interrupt (not the threads) doing it.
+fn hog(label: &'static str, color: u8) {
+    let mut last = ticks();
+    let mut round = 0;
+    while round < HOG_ROUNDS {
+        let now = ticks();
+        if now >= last + HOG_PRINT_EVERY {
+            last = now;
+            round += 1;
+            cprintln!(color, "  [t={:>4}] thread {} is running   (round {}/{})", now, label, round, HOG_ROUNDS);
+        }
+    }
+}
+
+fn hog_a() {
+    hog("A", 0x0B);
+}
+fn hog_b() {
+    hog("B", 0x0E);
+}
+fn hog_c() {
+    hog("C", 0x0A);
+}
+
+fn any_other_thread_alive() -> bool {
+    without_interrupts(|| {
+        let s = SCHED.get();
+        (1..MAX_THREADS)
+            .any(|i| matches!(s.threads[i].state, State::New | State::Ready | State::Running | State::Waiting))
+    })
 }
 
 // ===========================================================================
-// PART 4: boot screen (your original code)
+// PART 5: boot screen (your original code)
 // ===========================================================================
 
 /// Print a "[ OK ] message" line.
@@ -682,7 +997,8 @@ fn boot_screen() {
 
     status(12, b"VGA text mode ready");
     status(13, b"PS/2 keyboard driver ready");
-    status(14, b"Thread manager ready");
+    status(14, b"Timer interrupt ready (100 Hz)");
+    status(15, b"Preemptive scheduler ready");
 
     loading_bar(18);
 
@@ -693,7 +1009,7 @@ fn boot_screen() {
 }
 
 // ===========================================================================
-// PART 5: the shell / CLI (requirement 1)
+// PART 6: the shell / CLI (requirement 1)
 // ===========================================================================
 
 fn prompt() {
@@ -708,8 +1024,10 @@ fn cmd_help() {
     println!("  clear         clear the screen");
     println!("  about         information about this OS");
     println!("  echo <text>   print the text back");
-    println!("  threads       show the thread table and states");
-    println!("  demo          run 2 kernel threads and show state changes");
+    println!("  uptime        time since boot (counted by the timer)");
+    println!("  threads       show the thread table, states and CPU ticks");
+    println!("  demo          2 threads that sleep/yield: shows state changes");
+    println!("  preempt       3 threads that never yield: the timer switches them");
     println!("  reboot        restart the computer");
 }
 
@@ -717,28 +1035,51 @@ fn cmd_about() {
     for (i, line) in BANNER.iter().enumerate() {
         set_color(BANNER_COLORS[i]);
         for &b in line.iter() {
-            CONSOLE.get().write_byte(b);
+            print_raw(b);
         }
         println!();
     }
     set_color(0x07);
     println!("JABAR OS - a tiny OS written in Rust");
-    println!("Features: VGA console, PS/2 keyboard, CLI, kernel threads");
+    println!("Features: VGA console, keyboard, CLI, threads, preemptive scheduler");
+}
+
+fn cmd_uptime() {
+    let t = ticks();
+    println!("up {}.{:02} s ({} ticks at {} Hz)", t / TICK_HZ as u64, t % TICK_HZ as u64, t, TICK_HZ);
 }
 
 fn cmd_threads() {
-    let s = SCHED.get();
-    println!("ID  NAME      STATE");
-    for i in 0..MAX_THREADS {
-        let t = &s.threads[i];
+    let snapshot = without_interrupts(|| SCHED.get().threads); // copy the table
+    println!("ID  NAME      STATE        CPU TICKS");
+    for (i, t) in snapshot.iter().enumerate() {
         if t.state != State::Free {
-            println!("{:<3} {:<9} {}", i, t.name, t.state.name());
+            println!("{:<3} {:<9} {:<12} {}", i, t.name, t.state.name(), t.ticks_used);
         }
+    }
+}
+
+/// Forget threads that already finished, so old demo threads don't stay in the table.
+fn reap_terminated() {
+    without_interrupts(|| {
+        for i in 1..MAX_THREADS {
+            if SCHED.get().threads[i].state == State::Terminated {
+                SCHED.get().threads[i] = EMPTY_THREAD;
+            }
+        }
+    });
+}
+
+/// The shell thread waits here until every other thread has finished.
+fn wait_for_threads() {
+    while any_other_thread_alive() {
+        sleep(2); // let the others run (the shell is thread 0)
     }
 }
 
 fn cmd_demo() {
     clear_console();
+    reap_terminated();
     println!("Creating 2 kernel threads (counter, squares)...");
     SCHED.get().verbose = true;
 
@@ -748,14 +1089,27 @@ fn cmd_demo() {
         return;
     }
 
-    // The shell is thread 0. It keeps handing the CPU to the others
-    // until all of them have finished.
-    while any_demo_thread_alive() {
-        yield_now();
+    wait_for_threads();
+    SCHED.get().verbose = false;
+    println!("All demo threads finished. Final table:");
+    cmd_threads();
+}
+
+fn cmd_preempt() {
+    clear_console();
+    reap_terminated();
+    println!("3 CPU-hungry threads. None of them ever yields or sleeps.");
+    println!("Time slice = {} ticks ({} ms). Watch A, B, C take turns:", TIME_SLICE_TICKS, TIME_SLICE_TICKS * 1000 / TICK_HZ);
+
+    let ok = spawn("A", hog_a).is_some() && spawn("B", hog_b).is_some() && spawn("C", hog_c).is_some();
+    if !ok {
+        println!("No free thread slot!");
+        return;
     }
 
-    SCHED.get().verbose = false;
-    println!("All demo threads finished. Type 'threads' to see their final states.");
+    wait_for_threads();
+    println!("All threads finished. Final table (CPU TICKS = fair share):");
+    cmd_threads();
 }
 
 fn run_command(line: &str) {
@@ -773,14 +1127,12 @@ fn run_command(line: &str) {
         "clear" => clear_console(),
         "about" => cmd_about(),
         "echo" => println!("{}", rest),
+        "uptime" => cmd_uptime(),
         "threads" => cmd_threads(),
         "demo" => cmd_demo(),
+        "preempt" => cmd_preempt(),
         "reboot" => reboot(),
-        _ => {
-            set_color(0x0C); // light red
-            println!("Unknown command: '{}'. Type 'help'.", cmd);
-            set_color(0x07);
-        }
+        _ => cprintln!(0x0C, "Unknown command: '{}'. Type 'help'.", cmd),
     }
 }
 
@@ -805,8 +1157,7 @@ fn shell() -> ! {
             8 => {
                 if len > 0 {
                     len -= 1;
-                    CONSOLE.get().write_byte(8); // erase on screen
-                    CONSOLE.get().update_cursor();
+                    print_raw(8); // erase on screen
                 }
             }
             c if len < buf.len() => {
@@ -826,16 +1177,21 @@ fn shell() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     sched_init();
+    idt_init(); // tell the CPU where the interrupt handlers are
+    pic_init(); // move the hardware interrupt numbers
+    pit_init(TICK_HZ); // start the timer
+    enable_interrupts(); // from now on the timer can switch threads
     boot_screen();
     shell()
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    unsafe { asm!("cli", options(nostack)) };
     set_color(0x4F); // white on red
     println!();
     println!(" KERNEL PANIC: {} ", info);
     loop {
-        core::hint::spin_loop();
+        halt();
     }
 }
