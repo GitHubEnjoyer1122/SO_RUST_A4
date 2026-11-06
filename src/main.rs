@@ -1183,6 +1183,170 @@ mod allocator {
 }
 
 // ===========================================================================
+// PART 5c: RAM file system (requirement 7)
+// ===========================================================================
+// A flat table of up to 16 files. The file NAME lives in the table; the file
+// CONTENT lives in the heap (allocated with allocator::alloc), so creating and
+// deleting files changes the memory numbers shown by 'meminfo'.
+// Everything is in RAM, so all files disappear when the computer restarts.
+
+mod vfs {
+    use super::{allocator, without_interrupts, Global};
+
+    pub const MAX_FILES: usize = 16; // rows in the file table
+    pub const NAME_MAX: usize = 16; // longest file name
+    pub const FILE_MAX: usize = 1024; // largest file content in bytes
+
+    /// One row of the file table.
+    #[derive(Clone, Copy)]
+    struct File {
+        used: bool,
+        name: [u8; NAME_MAX],
+        name_len: usize,
+        data: *mut u8, // where the content is in the heap (null = empty file)
+        len: usize,    // content size in bytes
+    }
+
+    const EMPTY: File =
+        File { used: false, name: [0; NAME_MAX], name_len: 0, data: core::ptr::null_mut(), len: 0 };
+
+    static FILES: Global<[File; MAX_FILES]> = Global::new([EMPTY; MAX_FILES]);
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Error {
+        NotFound,
+        Exists,
+        TableFull,
+        NameInvalid,
+        TooBig,
+        NoMemory,
+    }
+
+    impl Error {
+        pub fn text(self) -> &'static str {
+            match self {
+                Error::NotFound => "no such file",
+                Error::Exists => "file already exists",
+                Error::TableFull => "file table is full",
+                Error::NameInvalid => "invalid name (1-16 visible characters, no spaces)",
+                Error::TooBig => "file too large (max 1024 bytes)",
+                Error::NoMemory => "out of memory (heap is full)",
+            }
+        }
+    }
+
+    fn valid_name(name: &str) -> bool {
+        let b = name.as_bytes();
+        !b.is_empty() && b.len() <= NAME_MAX && b.iter().all(|&c| (0x21..=0x7e).contains(&c))
+    }
+
+    /// Find the table row that has this name.
+    fn find(files: &[File; MAX_FILES], name: &str) -> Option<usize> {
+        let n = name.as_bytes();
+        (0..MAX_FILES).find(|&i| files[i].used && &files[i].name[..files[i].name_len] == n)
+    }
+
+    // The public functions switch the timer off while they work
+    // (without_interrupts), so a thread switch cannot corrupt the table.
+
+    /// CREATE: add an empty file.
+    pub fn create(name: &str) -> Result<(), Error> {
+        without_interrupts(|| -> Result<(), Error> {
+            if !valid_name(name) {
+                return Err(Error::NameInvalid);
+            }
+            let files = FILES.get();
+            if find(files, name).is_some() {
+                return Err(Error::Exists);
+            }
+            let slot = (0..MAX_FILES).find(|&i| !files[i].used).ok_or(Error::TableFull)?;
+            let mut f = EMPTY;
+            f.used = true;
+            f.name_len = name.len();
+            f.name[..name.len()].copy_from_slice(name.as_bytes());
+            files[slot] = f;
+            Ok(())
+        })
+    }
+
+    /// UPDATE: replace the content (append = false) or add to it (append = true).
+    /// The new block is allocated BEFORE the old one is freed, so if the heap is
+    /// full the old content stays safe.
+    pub fn write(name: &str, text: &[u8], append: bool) -> Result<usize, Error> {
+        without_interrupts(|| -> Result<usize, Error> {
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            let old_len = if append { files[i].len } else { 0 };
+            let new_len = old_len + text.len();
+            if new_len > FILE_MAX {
+                return Err(Error::TooBig);
+            }
+            if new_len == 0 {
+                // nothing to store: release the old content, keep the file empty
+                if !files[i].data.is_null() {
+                    allocator::free(files[i].data);
+                }
+                files[i].data = core::ptr::null_mut();
+                files[i].len = 0;
+                return Ok(0);
+            }
+            let new_ptr = allocator::alloc(new_len).ok_or(Error::NoMemory)?;
+            unsafe {
+                if old_len > 0 {
+                    core::ptr::copy_nonoverlapping(files[i].data as *const u8, new_ptr, old_len);
+                }
+                core::ptr::copy_nonoverlapping(text.as_ptr(), new_ptr.add(old_len), text.len());
+            }
+            if !files[i].data.is_null() {
+                allocator::free(files[i].data);
+            }
+            files[i].data = new_ptr;
+            files[i].len = new_len;
+            Ok(new_len)
+        })
+    }
+
+    /// READ: copy the content into `out`, return how many bytes were copied.
+    pub fn read(name: &str, out: &mut [u8; FILE_MAX]) -> Result<usize, Error> {
+        without_interrupts(|| -> Result<usize, Error> {
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            let n = files[i].len;
+            if n > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(files[i].data as *const u8, out.as_mut_ptr(), n) };
+            }
+            Ok(n)
+        })
+    }
+
+    /// DELETE: give the content back to the heap and empty the table row.
+    pub fn delete(name: &str) -> Result<(), Error> {
+        without_interrupts(|| -> Result<(), Error> {
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            if !files[i].data.is_null() {
+                allocator::free(files[i].data);
+            }
+            files[i] = EMPTY;
+            Ok(())
+        })
+    }
+
+    /// Info about table row `i` (used by 'ls'): (name length, content size).
+    pub fn entry(i: usize, name_out: &mut [u8; NAME_MAX]) -> Option<(usize, usize)> {
+        without_interrupts(|| -> Option<(usize, usize)> {
+            let files = FILES.get();
+            if i >= MAX_FILES || !files[i].used {
+                return None;
+            }
+            let f = files[i];
+            name_out[..f.name_len].copy_from_slice(&f.name[..f.name_len]);
+            Some((f.name_len, f.len))
+        })
+    }
+}
+
+// ===========================================================================
 // PART 6: the shell / CLI (requirement 1)
 // ===========================================================================
 
@@ -1206,6 +1370,13 @@ fn cmd_help() {
     println!("  alloc <n>     allocate n bytes from the heap");
     println!("  free <id>     free a block made with alloc");
     println!("  memtest       automatic allocator test incl. out of memory");
+    println!("  ls            list files in the RAM disk");
+    println!("  touch <f>     create an empty file");
+    println!("  write <f> <t> replace the content of a file");
+    println!("  append <f> <t> add text to the end of a file");
+    println!("  cat <f>       show the content of a file");
+    println!("  rm <f>        delete a file");
+    println!("  vfstest       automatic CRUD test of the file system");
     println!("  reboot        restart the computer");
 }
 
@@ -1386,6 +1557,117 @@ fn cmd_memtest() {
     }
 }
 
+// --- file system commands (requirement 7) -----------------------------------
+
+fn vfs_err(e: vfs::Error) {
+    cprintln!(0x0C, "Error: {}", e.text());
+}
+
+fn print_file(name: &str) {
+    let mut buf = [0u8; vfs::FILE_MAX];
+    match vfs::read(name, &mut buf) {
+        Ok(0) => println!("(empty file)"),
+        Ok(n) => {
+            for &b in &buf[..n] {
+                print_raw(b);
+            }
+            println!();
+        }
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_ls() {
+    let mut count = 0;
+    let mut total = 0;
+    println!("NAME             SIZE");
+    for i in 0..vfs::MAX_FILES {
+        let mut name = [0u8; vfs::NAME_MAX];
+        if let Some((nl, size)) = vfs::entry(i, &mut name) {
+            println!("{:<16} {}", core::str::from_utf8(&name[..nl]).unwrap_or("?"), size);
+            count += 1;
+            total += size;
+        }
+    }
+    println!("{} file(s), {} bytes (max {} files)", count, total, vfs::MAX_FILES);
+}
+
+fn cmd_touch(name: &str) {
+    if name.is_empty() {
+        println!("Usage: touch <name>");
+        return;
+    }
+    match vfs::create(name) {
+        Ok(()) => println!("Created '{}'", name),
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_write(rest: &str, append: bool) {
+    let (name, text) = match rest.split_once(' ') {
+        Some((n, t)) => (n, t.trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        println!("Usage: write <name> <text>   or   append <name> <text>");
+        return;
+    }
+    match vfs::write(name, text.as_bytes(), append) {
+        Ok(n) => println!("'{}' now has {} bytes", name, n),
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_cat(name: &str) {
+    if name.is_empty() {
+        println!("Usage: cat <name>");
+        return;
+    }
+    print_file(name);
+}
+
+fn cmd_rm(name: &str) {
+    if name.is_empty() {
+        println!("Usage: rm <name>");
+        return;
+    }
+    match vfs::delete(name) {
+        Ok(()) => println!("Deleted '{}'", name),
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_vfstest() {
+    clear_console();
+    println!("== File system CRUD test ==");
+    let _ = vfs::delete("demo.txt"); // start clean if an old demo file exists
+
+    println!("1. CREATE demo.txt");
+    match vfs::create("demo.txt") {
+        Ok(()) => println!("   ok"),
+        Err(e) => vfs_err(e),
+    }
+    println!("2. WRITE 'hello jabar os'");
+    let _ = vfs::write("demo.txt", b"hello jabar os", false);
+    println!("3. READ:");
+    print_file("demo.txt");
+    println!("4. UPDATE: append ' - updated'");
+    let _ = vfs::write("demo.txt", b" - updated", true);
+    println!("5. READ again:");
+    print_file("demo.txt");
+    println!("6. The content lives in the heap:");
+    print_meminfo();
+    println!("7. DELETE demo.txt");
+    match vfs::delete("demo.txt") {
+        Ok(()) => println!("   ok"),
+        Err(e) => vfs_err(e),
+    }
+    println!("8. READ the deleted file:");
+    print_file("demo.txt");
+    println!("9. Heap after delete (memory returned):");
+    print_meminfo();
+}
+
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -1409,6 +1691,13 @@ fn run_command(line: &str) {
         "alloc" => cmd_alloc(rest),
         "free" => cmd_free(rest),
         "memtest" => cmd_memtest(),
+        "ls" => cmd_ls(),
+        "touch" => cmd_touch(rest),
+        "write" => cmd_write(rest, false),
+        "append" => cmd_write(rest, true),
+        "cat" => cmd_cat(rest),
+        "rm" => cmd_rm(rest),
+        "vfstest" => cmd_vfstest(),
         "reboot" => reboot(),
         _ => cprintln!(0x0C, "Unknown command: '{}'. Type 'help'.", cmd),
     }
