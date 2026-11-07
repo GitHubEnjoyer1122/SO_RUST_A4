@@ -1009,8 +1009,218 @@ fn boot_screen() {
 }
 
 // ===========================================================================
-<<<<<<< HEAD
-=======
+// NO 4: Sinkronisasi (mutex)
+// ===========================================================================
+
+struct Mutex {
+    name: &'static str,
+    owner: Global<Option<usize>>, // id thread pemegang kunci (None = bebas)
+}
+
+impl Mutex {
+    const fn new(name: &'static str) -> Self {
+        Mutex { name, owner: Global::new(None) }
+    }
+
+    fn try_lock(&self) -> bool {
+        without_interrupts(|| {
+            let me = SCHED.get().current;
+            let owner = self.owner.get();
+            if owner.is_some() {
+                false
+            } else {
+                *owner = Some(me);
+                true
+            }
+        })
+    }
+
+    fn lock(&self) {
+        while !self.try_lock() {
+            sleep(1);
+        }
+    }
+
+    fn lock_timeout(&self, limit: u64) -> bool {
+        let deadline = ticks() + limit;
+        while !self.try_lock() {
+            if ticks() >= deadline {
+                return false;
+            }
+            sleep(1);
+        }
+        true
+    }
+
+    fn unlock(&self) {
+        without_interrupts(|| {
+            let me = SCHED.get().current;
+            let owner = self.owner.get();
+            if *owner == Some(me) {
+                *owner = None;
+            }
+        });
+    }
+
+    fn force_unlock(&self) {
+        without_interrupts(|| *self.owner.get() = None);
+    }
+
+    fn owner(&self) -> Option<usize> {
+        without_interrupts(|| *self.owner.get())
+    }
+}
+
+const SYNC_ROUNDS: u64 = 100;
+static SHARED_COUNTER: Global<u64> = Global::new(0);
+static COUNTER_LOCK: Mutex = Mutex::new("counter");
+static USE_LOCK: Global<bool> = Global::new(false);
+
+fn counter_worker() {
+    let use_lock = *USE_LOCK.get();
+    for _ in 0..SYNC_ROUNDS {
+        if use_lock {
+            COUNTER_LOCK.lock();
+        }
+        let tmp = unsafe { core::ptr::read_volatile(SHARED_COUNTER.get() as *const u64) };
+        yield_now(); // thread lain bisa jalan tepat di sini
+        unsafe { core::ptr::write_volatile(SHARED_COUNTER.get() as *mut u64, tmp + 1) };
+        if use_lock {
+            COUNTER_LOCK.unlock();
+        }
+    }
+}
+
+fn counter_a() {
+    counter_worker();
+}
+fn counter_b() {
+    counter_worker();
+}
+
+fn run_counter_round(with_lock: bool) -> u64 {
+    reap_terminated();
+    *SHARED_COUNTER.get() = 0;
+    *USE_LOCK.get() = with_lock;
+    COUNTER_LOCK.force_unlock();
+    if spawn("inc-A", counter_a).is_none() || spawn("inc-B", counter_b).is_none() {
+        println!("No free thread slot!");
+        return 0;
+    }
+    wait_for_threads();
+    *SHARED_COUNTER.get()
+}
+
+fn cmd_synctest() {
+    clear_console();
+    let expected = 2 * SYNC_ROUNDS;
+    println!("== Synchronization test: 2 threads x {} increments ==", SYNC_ROUNDS);
+    println!("Expected final counter = {}", expected);
+    println!();
+
+    println!("1. WITHOUT mutex:");
+    let r1 = run_counter_round(false);
+    if r1 == expected {
+        println!("   counter = {} (no race seen this time)", r1);
+    } else {
+        cprintln!(0x0C, "   counter = {}  <- RACE CONDITION ({} updates lost)", r1, expected - r1);
+    }
+    println!();
+
+    println!("2. WITH mutex (lock before read, unlock after write):");
+    let r2 = run_counter_round(true);
+    if r2 == expected {
+        cprintln!(0x0A, "   counter = {}  <- CONSISTENT, no update lost", r2);
+    } else {
+        cprintln!(0x0C, "   counter = {}  <- unexpected!", r2);
+    }
+}
+
+// ===========================================================================
+// NO 5: Deadlock
+// ===========================================================================
+
+static LOCK_A: Mutex = Mutex::new("A");
+static LOCK_B: Mutex = Mutex::new("B");
+const DEADLOCK_TIMEOUT: u64 = 150; // 1.5 detik, lalu thread menyerah & melapor
+static STUCK_COUNT: Global<u32> = Global::new(0);
+
+fn deadlock_worker(me: &'static str, first: &Mutex, second: &Mutex) {
+    println!("  [{}] lock {} ...", me, first.name);
+    first.lock();
+    println!("  [{}] holds {}, now wants {}", me, first.name, second.name);
+    sleep(30); // 0.3 s
+    if second.lock_timeout(DEADLOCK_TIMEOUT) {
+        cprintln!(0x0A, "  [{}] got {} and {} -> work done", me, first.name, second.name);
+        second.unlock();
+    } else {
+        cprintln!(0x0C, "  [{}] STUCK: waiting for {} (held by the other thread)", me, second.name);
+        without_interrupts(|| *STUCK_COUNT.get() += 1);
+        // tetap pegang kunci pertama sampai thread satunya juga STUCK
+        let limit = ticks() + 100;
+        while without_interrupts(|| *STUCK_COUNT.get()) < 2 && ticks() < limit {
+            sleep(1);
+        }
+    }
+    first.unlock();
+}
+
+// Versi deadlock: urutan kunci berlawanan
+fn dl_x() {
+    deadlock_worker("X", &LOCK_A, &LOCK_B);
+}
+fn dl_y_bad() {
+    deadlock_worker("Y", &LOCK_B, &LOCK_A);
+}
+// Versi aman: urutan kunci sama
+fn dl_y_good() {
+    deadlock_worker("Y", &LOCK_A, &LOCK_B);
+}
+
+fn owner_text(m: &Mutex) -> &'static str {
+    match m.owner() {
+        Some(1) => "thread X",
+        Some(2) => "thread Y",
+        Some(0) => "shell",
+        Some(_) => "other thread",
+        None => "nobody",
+    }
+}
+
+fn cmd_deadlock() {
+    clear_console();
+    println!("== Deadlock demo ==");
+
+    println!("1. X: lock A -> B     Y: lock B -> A   (opposite order)");
+    reap_terminated();
+    LOCK_A.force_unlock();
+    LOCK_B.force_unlock();
+    *STUCK_COUNT.get() = 0;
+    if spawn("X", dl_x).is_none() || spawn("Y", dl_y_bad).is_none() {
+        println!("No free thread slot!");
+        return;
+    }
+    sleep(70);
+    cprintln!(0x0E, "   Snapshot: A held by {}, B held by {}", owner_text(&LOCK_A), owner_text(&LOCK_B));
+    cmd_threads();
+    wait_for_threads();
+    cprintln!(0x0C, "   => DEADLOCK: X waits for B, Y waits for A (circular wait).");
+    cprintln!(0x07, "      (the kernel broke it with a timeout)");
+    println!();
+
+    println!("2. Fix: both threads lock A first, then B (fixed order)");
+    reap_terminated();
+    LOCK_A.force_unlock();
+    LOCK_B.force_unlock();
+    if spawn("X", dl_x).is_none() || spawn("Y", dl_y_good).is_none() {
+        println!("No free thread slot!");
+        return;
+    }
+    wait_for_threads();
+    cprintln!(0x0A, "   => No circular wait possible: both finished.");
+}
+
+// ===========================================================================
 // PART 5b: memory allocator (requirement 6)
 // ===========================================================================
 // Design: one fixed heap of 64 KB, described by a table of blocks.
@@ -1399,7 +1609,6 @@ mod vfs {
 }   
 
 // ===========================================================================
->>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
 // PART 6: the shell / CLI (requirement 1)
 // ===========================================================================
 
@@ -1422,9 +1631,6 @@ fn cmd_help() {
     println!("  threads       show the thread table, states and CPU ticks");
     println!("  demo          2 threads that sleep/yield: shows state changes");
     println!("  preempt       3 threads that never yield: the timer switches them");
-<<<<<<< HEAD
-    println!("  reboot        restart the computer");
-=======
     println!("  meminfo       show heap usage (used / free / blocks)");
     println!("  alloc <n>     allocate n bytes from the heap");
     println!("  free <id>     free a block made with alloc");
@@ -1441,8 +1647,9 @@ fn cmd_help() {
     println!("  chmod <f> <m> ro|rw, root only (read-only files)");  // 8
     println!("  accesstest    automatic access-control test");  // 8
     println!("  reboot        restart (root only)");  // 8
+    println!("  synctest      no 4: race condition vs mutex");
+    println!("  deadlock      no 5: deadlock + the fix");
     
->>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
 }
 
 fn cmd_about() {
@@ -1526,8 +1733,6 @@ fn cmd_preempt() {
     cmd_threads();
 }
 
-<<<<<<< HEAD
-=======
 // --- memory commands (requirement 6) ----------------------------------------
 
 const MAX_ALLOCS: usize = 16;
@@ -1831,7 +2036,6 @@ fn cmd_accesstest() {
     *USER.get() = before;
 }
 
->>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -1851,9 +2055,6 @@ fn run_command(line: &str) {
         "threads" => cmd_threads(),
         "demo" => cmd_demo(),
         "preempt" => cmd_preempt(),
-<<<<<<< HEAD
-        "reboot" => reboot(),
-=======
         "meminfo" => print_meminfo(),
         "alloc" => cmd_alloc(rest),
         "free" => cmd_free(rest),
@@ -1869,6 +2070,8 @@ fn run_command(line: &str) {
         "su" => cmd_su(rest),
         "chmod" => cmd_chmod(rest),
         "accesstest" => cmd_accesstest(),
+        "synctest" => cmd_synctest(),
+        "deadlock" => cmd_deadlock(),
         "reboot" => {
             if is_root() {
                 reboot()
@@ -1876,7 +2079,6 @@ fn run_command(line: &str) {
                 cprintln!(0x0C, "Error: permission denied (reboot needs root)");
             }
         }
->>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
         _ => cprintln!(0x0C, "Unknown command: '{}'. Type 'help'.", cmd),
     }
 }
