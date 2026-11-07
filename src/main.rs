@@ -1009,14 +1009,408 @@ fn boot_screen() {
 }
 
 // ===========================================================================
+<<<<<<< HEAD
+=======
+// PART 5b: memory allocator (requirement 6)
+// ===========================================================================
+// Design: one fixed heap of 64 KB, described by a table of blocks.
+// Every block is either USED or FREE.
+//   alloc: first-fit (take the first free block that is big enough),
+//          split it if it is bigger than needed.
+//   free : mark the block free, then merge it with free neighbours
+//          (coalescing) so the heap does not fall apart into tiny holes.
+// If nothing fits, alloc returns None. The kernel does not crash.
+
+mod allocator {
+    use super::{without_interrupts, Global};
+
+    pub const HEAP_SIZE: usize = 64 * 1024; // total heap size in bytes
+    const MAX_BLOCKS: usize = 64; // max number of blocks the table can describe
+    const ALIGN: usize = 16; // every block size is a multiple of 16 bytes
+
+    /// The raw memory that alloc() hands out.
+    #[repr(align(16))]
+    struct Heap([u8; HEAP_SIZE]);
+    static HEAP: Global<Heap> = Global::new(Heap([0; HEAP_SIZE]));
+
+    /// One row of the block table: where it starts, how big, used or free.
+    #[derive(Clone, Copy)]
+    struct Block {
+        offset: usize,
+        size: usize,
+        used: bool,
+    }
+
+    struct Allocator {
+        blocks: [Block; MAX_BLOCKS], // always sorted by offset, covers the whole heap
+        count: usize,                // how many rows of the table are in use
+        failed: usize,               // how many allocations were refused (out of memory)
+    }
+
+    static ALLOCATOR: Global<Allocator> = Global::new(Allocator::new());
+
+    fn round_up(n: usize) -> usize {
+        (n + ALIGN - 1) / ALIGN * ALIGN
+    }
+
+    impl Allocator {
+        const fn new() -> Self {
+            let mut blocks = [Block { offset: 0, size: 0, used: false }; MAX_BLOCKS];
+            blocks[0] = Block { offset: 0, size: HEAP_SIZE, used: false }; // one big free block
+            Allocator { blocks, count: 1, failed: 0 }
+        }
+
+        /// Remove row `idx` from the table (shift the rows after it one step up).
+        fn remove(&mut self, idx: usize) {
+            let mut j = idx;
+            while j + 1 < self.count {
+                self.blocks[j] = self.blocks[j + 1];
+                j += 1;
+            }
+            self.count -= 1;
+        }
+
+        fn alloc(&mut self, size: usize) -> Option<usize> {
+            if size == 0 {
+                return None;
+            }
+            let need = round_up(size);
+
+            let mut i = 0;
+            while i < self.count {
+                let b = self.blocks[i];
+                if !b.used && b.size >= need {
+                    let rest = b.size - need;
+                    if rest > 0 && self.count < MAX_BLOCKS {
+                        // split: shift rows down to make room for the leftover block
+                        let mut j = self.count;
+                        while j > i + 1 {
+                            self.blocks[j] = self.blocks[j - 1];
+                            j -= 1;
+                        }
+                        self.blocks[i + 1] = Block { offset: b.offset + need, size: rest, used: false };
+                        self.count += 1;
+                        self.blocks[i].size = need;
+                    }
+                    self.blocks[i].used = true;
+                    return Some(self.blocks[i].offset);
+                }
+                i += 1;
+            }
+
+            self.failed += 1; // nothing fits: report failure, do NOT crash
+            None
+        }
+
+        fn free(&mut self, offset: usize) -> bool {
+            let mut i = 0;
+            while i < self.count {
+                if self.blocks[i].offset == offset {
+                    if !self.blocks[i].used {
+                        return false; // double free: already free
+                    }
+                    self.blocks[i].used = false;
+
+                    // merge with the next block if it is free too
+                    if i + 1 < self.count && !self.blocks[i + 1].used {
+                        self.blocks[i].size += self.blocks[i + 1].size;
+                        self.remove(i + 1);
+                    }
+                    // merge with the previous block if it is free too
+                    if i > 0 && !self.blocks[i - 1].used {
+                        self.blocks[i - 1].size += self.blocks[i].size;
+                        self.remove(i);
+                    }
+                    return true;
+                }
+                i += 1;
+            }
+            false // no block starts at this address
+        }
+    }
+
+    // Public functions. without_interrupts = the timer cannot switch threads
+    // while the block table is being changed (otherwise two threads could
+    // corrupt it).
+
+    /// Ask for `size` bytes. Returns a pointer, or None if there is no room.
+    pub fn alloc(size: usize) -> Option<*mut u8> {
+        without_interrupts(|| -> Option<*mut u8> {
+            let offset = ALLOCATOR.get().alloc(size)?;
+            Some(unsafe { HEAP.get().0.as_mut_ptr().add(offset) })
+        })
+    }
+
+    /// Give a block back. Returns false if the pointer is not a used block.
+    pub fn free(ptr: *mut u8) -> bool {
+        without_interrupts(|| {
+            let base = HEAP.get().0.as_ptr() as usize;
+            let addr = ptr as usize;
+            if addr < base || addr >= base + HEAP_SIZE {
+                return false;
+            }
+            ALLOCATOR.get().free(addr - base)
+        })
+    }
+
+    pub struct Stats {
+        pub total: usize,
+        pub used: usize,
+        pub free: usize,
+        pub blocks: usize,
+        pub largest_free: usize,
+        pub failed: usize,
+    }
+
+    pub fn stats() -> Stats {
+        without_interrupts(|| {
+            let a = ALLOCATOR.get();
+            let mut used = 0;
+            let mut free = 0;
+            let mut largest = 0;
+            for i in 0..a.count {
+                let b = a.blocks[i];
+                if b.used {
+                    used += b.size;
+                } else {
+                    free += b.size;
+                    if b.size > largest {
+                        largest = b.size;
+                    }
+                }
+            }
+            Stats { total: HEAP_SIZE, used, free, blocks: a.count, largest_free: largest, failed: a.failed }
+        })
+    }
+}
+
+// ===========================================================================
+// PART 5d: users + access control (requirement 8)
+// ===========================================================================
+// Dua user: guest (default) dan root. File bertanda read-only hanya boleh
+// diubah/dihapus oleh root. Pengecekan dilakukan di dalam vfs (kernel),
+// jadi shell tidak bisa melewatinya.
+
+#[derive(Clone, Copy, PartialEq)]
+enum User {
+    Root,
+    Guest,
+}
+
+impl User {
+    fn name(self) -> &'static str {
+        match self {
+            User::Root => "root",
+            User::Guest => "guest",
+        }
+    }
+}
+
+const ROOT_PASSWORD: &str = "jabar";
+static USER: Global<User> = Global::new(User::Guest);
+
+fn is_root() -> bool {
+    *USER.get() == User::Root
+}
+
+// ===========================================================================
+// PART 5c: RAM file system (requirement 7)
+// ===========================================================================
+// A flat table of up to 16 files. The file NAME lives in the table; the file
+// CONTENT lives in the heap (allocated with allocator::alloc), so creating and
+// deleting files changes the memory numbers shown by 'meminfo'.
+// Everything is in RAM, so all files disappear when the computer restarts.
+
+mod vfs {
+     use super::{allocator, is_root, without_interrupts, Global}; // 8
+
+    pub const MAX_FILES: usize = 16; // rows in the file table
+    pub const NAME_MAX: usize = 16; // longest file name
+    pub const FILE_MAX: usize = 1024; // largest file content in bytes
+
+    /// One row of the file table.
+    #[derive(Clone, Copy)]
+    struct File {
+        used: bool,
+        name: [u8; NAME_MAX],
+        name_len: usize,
+        data: *mut u8, // where the content is in the heap (null = empty file)
+        len: usize,    // content size in bytes
+        readonly: bool, // 8
+    }
+
+   const EMPTY: File =
+        File { used: false, name: [0; NAME_MAX], name_len: 0, data: core::ptr::null_mut(), len: 0, readonly: false };
+    static FILES: Global<[File; MAX_FILES]> = Global::new([EMPTY; MAX_FILES]); // 8
+
+    #[derive(Clone, Copy, PartialEq)]
+    pub enum Error {
+        NotFound,
+        Exists,
+        TableFull,
+        NameInvalid,
+        TooBig,
+        Denied, // 8
+        NoMemory,
+    }
+
+    impl Error {
+        pub fn text(self) -> &'static str {
+            match self {
+                Error::NotFound => "no such file",
+                Error::Exists => "file already exists",
+                Error::TableFull => "file table is full",
+                Error::NameInvalid => "invalid name (1-16 visible characters, no spaces)",
+                Error::TooBig => "file too large (max 1024 bytes)",
+                Error::NoMemory => "out of memory (heap is full)",
+                Error::Denied => "permission denied", // 8
+            }
+        }
+    }
+
+    fn valid_name(name: &str) -> bool {
+        let b = name.as_bytes();
+        !b.is_empty() && b.len() <= NAME_MAX && b.iter().all(|&c| (0x21..=0x7e).contains(&c))
+    }
+
+    /// Find the table row that has this name.
+    fn find(files: &[File; MAX_FILES], name: &str) -> Option<usize> {
+        let n = name.as_bytes();
+        (0..MAX_FILES).find(|&i| files[i].used && &files[i].name[..files[i].name_len] == n)
+    }
+
+    // The public functions switch the timer off while they work
+    // (without_interrupts), so a thread switch cannot corrupt the table.
+
+    /// CREATE: add an empty file.
+    pub fn create(name: &str) -> Result<(), Error> {
+        without_interrupts(|| -> Result<(), Error> {
+            if !valid_name(name) {
+                return Err(Error::NameInvalid);
+            }
+            let files = FILES.get();
+            if find(files, name).is_some() {
+                return Err(Error::Exists);
+            }
+            let slot = (0..MAX_FILES).find(|&i| !files[i].used).ok_or(Error::TableFull)?;
+            let mut f = EMPTY;
+            f.used = true;
+            f.name_len = name.len();
+            f.name[..name.len()].copy_from_slice(name.as_bytes());
+            files[slot] = f;
+            Ok(())
+        })
+    }
+
+    /// UPDATE: replace the content (append = false) or add to it (append = true).
+    /// The new block is allocated BEFORE the old one is freed, so if the heap is
+    /// full the old content stays safe.
+    pub fn write(name: &str, text: &[u8], append: bool) -> Result<usize, Error> {
+        without_interrupts(|| -> Result<usize, Error> {
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            if files[i].readonly && !is_root() { // 8
+                return Err(Error::Denied);       // 8
+            }                                    // 8
+            let old_len = if append { files[i].len } else { 0 };
+            let new_len = old_len + text.len();
+            if new_len > FILE_MAX {
+                return Err(Error::TooBig);
+            }
+            if new_len == 0 {
+                // nothing to store: release the old content, keep the file empty
+                if !files[i].data.is_null() {
+                    allocator::free(files[i].data);
+                }
+                files[i].data = core::ptr::null_mut();
+                files[i].len = 0;
+                return Ok(0);
+            }
+            let new_ptr = allocator::alloc(new_len).ok_or(Error::NoMemory)?;
+            unsafe {
+                if old_len > 0 {
+                    core::ptr::copy_nonoverlapping(files[i].data as *const u8, new_ptr, old_len);
+                }
+                core::ptr::copy_nonoverlapping(text.as_ptr(), new_ptr.add(old_len), text.len());
+            }
+            if !files[i].data.is_null() {
+                allocator::free(files[i].data);
+            }
+            files[i].data = new_ptr;
+            files[i].len = new_len;
+            Ok(new_len)
+        })
+    }
+
+    /// READ: copy the content into `out`, return how many bytes were copied.
+    pub fn read(name: &str, out: &mut [u8; FILE_MAX]) -> Result<usize, Error> {
+        without_interrupts(|| -> Result<usize, Error> {
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            let n = files[i].len;
+            if n > 0 {
+                unsafe { core::ptr::copy_nonoverlapping(files[i].data as *const u8, out.as_mut_ptr(), n) };
+            }
+            Ok(n)
+        })
+    }
+
+    /// DELETE: give the content back to the heap and empty the table row.
+    pub fn delete(name: &str) -> Result<(), Error> {
+        without_interrupts(|| -> Result<(), Error> {
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            if files[i].readonly && !is_root() { // 8
+                return Err(Error::Denied);       // 8
+            }                                    // 8
+            if !files[i].data.is_null() {
+                allocator::free(files[i].data);
+            }
+            files[i] = EMPTY;
+            Ok(())
+        })
+    }
+
+    /// CHMOD: hanya root yang boleh mengubah mode file. // 8
+    pub fn set_readonly(name: &str, ro: bool) -> Result<(), Error> {
+        without_interrupts(|| -> Result<(), Error> {
+            if !is_root() {
+                return Err(Error::Denied);
+            }
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            files[i].readonly = ro;
+            Ok(())
+        })
+    }
+
+    // 8
+    pub fn entry(i: usize, name_out: &mut [u8; NAME_MAX]) -> Option<(usize, usize, bool)> {
+        without_interrupts(|| -> Option<(usize, usize, bool)> {
+            let files = FILES.get();
+            if i >= MAX_FILES || !files[i].used {
+                return None;
+            }
+            let f = files[i];
+            name_out[..f.name_len].copy_from_slice(&f.name[..f.name_len]);
+            Some((f.name_len, f.len, f.readonly))
+        })
+    } 
+}   
+
+// ===========================================================================
+>>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
 // PART 6: the shell / CLI (requirement 1)
 // ===========================================================================
 
+// 8
 fn prompt() {
-    set_color(0x0A); // light green
-    print!("jabar> ");
+    let root = is_root();
+    set_color(if root { 0x0C } else { 0x0A });
+    print!("{}@jabar{} ", USER.get().name(), if root { "#" } else { ">" });
     set_color(0x07);
 }
+
 
 fn cmd_help() {
     println!("Commands:");
@@ -1028,7 +1422,27 @@ fn cmd_help() {
     println!("  threads       show the thread table, states and CPU ticks");
     println!("  demo          2 threads that sleep/yield: shows state changes");
     println!("  preempt       3 threads that never yield: the timer switches them");
+<<<<<<< HEAD
     println!("  reboot        restart the computer");
+=======
+    println!("  meminfo       show heap usage (used / free / blocks)");
+    println!("  alloc <n>     allocate n bytes from the heap");
+    println!("  free <id>     free a block made with alloc");
+    println!("  memtest       automatic allocator test incl. out of memory");
+    println!("  ls            list files in the RAM disk");
+    println!("  touch <f>     create an empty file");
+    println!("  write <f> <t> replace the content of a file");
+    println!("  append <f> <t> add text to the end of a file");
+    println!("  cat <f>       show the content of a file");
+    println!("  rm <f>        delete a file");
+    println!("  vfstest       automatic CRUD test of the file system");
+    println!("  whoami        show the current user");  // 8
+    println!("  su <u> [pw]   switch user: su guest / su root jabar");  // 8
+    println!("  chmod <f> <m> ro|rw, root only (read-only files)");  // 8
+    println!("  accesstest    automatic access-control test");  // 8
+    println!("  reboot        restart (root only)");  // 8
+    
+>>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
 }
 
 fn cmd_about() {
@@ -1112,6 +1526,312 @@ fn cmd_preempt() {
     cmd_threads();
 }
 
+<<<<<<< HEAD
+=======
+// --- memory commands (requirement 6) ----------------------------------------
+
+const MAX_ALLOCS: usize = 16;
+// (address, size) of every block the user allocated with 'alloc'. address 0 = empty slot.
+static ALLOCS: Global<[(usize, usize); MAX_ALLOCS]> = Global::new([(0, 0); MAX_ALLOCS]);
+
+fn print_meminfo() {
+    let s = allocator::stats();
+    println!("  Heap {} B | used {} B | free {} B", s.total, s.used, s.free);
+    println!("  Blocks {} | largest free {} B | refused (OOM) {}", s.blocks, s.largest_free, s.failed);
+}
+
+fn cmd_alloc(arg: &str) {
+    let size = match arg.parse::<usize>() {
+        Ok(n) => n,
+        Err(_) => {
+            println!("Usage: alloc <size in bytes>");
+            return;
+        }
+    };
+    let slots = ALLOCS.get();
+    let slot = match slots.iter().position(|s| s.0 == 0) {
+        Some(i) => i,
+        None => {
+            println!("Allocation table full (max {}). Use 'free <id>'.", MAX_ALLOCS);
+            return;
+        }
+    };
+    match allocator::alloc(size) {
+        Some(ptr) => {
+            unsafe { core::ptr::write_bytes(ptr, 0xAA, size) }; // prove the memory is usable
+            slots[slot] = (ptr as usize, size);
+            println!("Allocated id={} ({} bytes)", slot, size);
+        }
+        None => cprintln!(0x0C, "Out of memory: cannot allocate {} bytes. Kernel still fine.", size),
+    }
+    print_meminfo();
+}
+
+fn cmd_free(arg: &str) {
+    let id = match arg.parse::<usize>() {
+        Ok(n) if n < MAX_ALLOCS => n,
+        _ => {
+            println!("Usage: free <id>   (id from 'alloc')");
+            return;
+        }
+    };
+    let slots = ALLOCS.get();
+    let (addr, size) = slots[id];
+    if addr == 0 {
+        println!("Slot {} is empty.", id);
+        return;
+    }
+    if allocator::free(addr as *mut u8) {
+        slots[id] = (0, 0);
+        println!("Freed id={} ({} bytes)", id, size);
+    } else {
+        println!("Free failed.");
+    }
+    print_meminfo();
+}
+
+fn cmd_memtest() {
+    clear_console();
+    println!("== Memory allocator test ==");
+    println!("1. Fresh heap:");
+    print_meminfo();
+
+    let a = allocator::alloc(1000);
+    let b = allocator::alloc(2000);
+    let c = allocator::alloc(3000);
+    println!("2. After alloc 1000 + 2000 + 3000:");
+    print_meminfo();
+
+    if let Some(p) = b {
+        allocator::free(p);
+    }
+    println!("3. After freeing the 2000 block (a hole in the middle):");
+    print_meminfo();
+
+    if let Some(p) = a {
+        allocator::free(p);
+    }
+    if let Some(p) = c {
+        allocator::free(p);
+    }
+    println!("4. After freeing everything (blocks merge back):");
+    print_meminfo();
+
+    println!("5. Asking for more than the whole heap:");
+    match allocator::alloc(allocator::HEAP_SIZE + 1) {
+        Some(_) => println!("  unexpected: it succeeded?"),
+        None => cprintln!(0x0A, "  Refused safely (out of memory). Kernel still running."),
+    }
+}
+
+// --- file system commands (requirement 7) -----------------------------------
+
+fn vfs_err(e: vfs::Error) {
+    cprintln!(0x0C, "Error: {}", e.text());
+}
+
+fn print_file(name: &str) {
+    let mut buf = [0u8; vfs::FILE_MAX];
+    match vfs::read(name, &mut buf) {
+        Ok(0) => println!("(empty file)"),
+        Ok(n) => {
+            for &b in &buf[..n] {
+                print_raw(b);
+            }
+            println!();
+        }
+        Err(e) => vfs_err(e),
+    }
+}
+
+// 8
+fn cmd_ls() {
+    let mut count = 0;
+    let mut total = 0;
+    println!("NAME             SIZE   MODE");
+    for i in 0..vfs::MAX_FILES {
+        let mut name = [0u8; vfs::NAME_MAX];
+        if let Some((nl, size, ro)) = vfs::entry(i, &mut name) {
+            println!(
+                "{:<16} {:<6} {}",
+                core::str::from_utf8(&name[..nl]).unwrap_or("?"),
+                size,
+                if ro { "ro" } else { "rw" }
+            );
+            count += 1;
+            total += size;
+        }
+    }
+    println!("{} file(s), {} bytes (max {} files)", count, total, vfs::MAX_FILES);
+}
+
+fn cmd_touch(name: &str) {
+    if name.is_empty() {
+        println!("Usage: touch <name>");
+        return;
+    }
+    match vfs::create(name) {
+        Ok(()) => println!("Created '{}'", name),
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_write(rest: &str, append: bool) {
+    let (name, text) = match rest.split_once(' ') {
+        Some((n, t)) => (n, t.trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        println!("Usage: write <name> <text>   or   append <name> <text>");
+        return;
+    }
+    match vfs::write(name, text.as_bytes(), append) {
+        Ok(n) => println!("'{}' now has {} bytes", name, n),
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_cat(name: &str) {
+    if name.is_empty() {
+        println!("Usage: cat <name>");
+        return;
+    }
+    print_file(name);
+}
+
+fn cmd_rm(name: &str) {
+    if name.is_empty() {
+        println!("Usage: rm <name>");
+        return;
+    }
+    match vfs::delete(name) {
+        Ok(()) => println!("Deleted '{}'", name),
+        Err(e) => vfs_err(e),
+    }
+}
+
+fn cmd_vfstest() {
+    clear_console();
+    println!("== File system CRUD test ==");
+    let _ = vfs::delete("demo.txt"); // start clean if an old demo file exists
+
+    println!("1. CREATE demo.txt");
+    match vfs::create("demo.txt") {
+        Ok(()) => println!("   ok"),
+        Err(e) => vfs_err(e),
+    }
+    println!("2. WRITE 'hello jabar os'");
+    let _ = vfs::write("demo.txt", b"hello jabar os", false);
+    println!("3. READ:");
+    print_file("demo.txt");
+    println!("4. UPDATE: append ' - updated'");
+    let _ = vfs::write("demo.txt", b" - updated", true);
+    println!("5. READ again:");
+    print_file("demo.txt");
+    println!("6. The content lives in the heap:");
+    print_meminfo();
+    println!("7. DELETE demo.txt");
+    match vfs::delete("demo.txt") {
+        Ok(()) => println!("   ok"),
+        Err(e) => vfs_err(e),
+    }
+    println!("8. READ the deleted file:");
+    print_file("demo.txt");
+    println!("9. Heap after delete (memory returned):");
+    print_meminfo();
+}
+
+// protection commands (requirement 8) 
+fn cmd_whoami() {
+    println!("{}", USER.get().name());
+}
+
+fn cmd_su(rest: &str) {
+    let (who, pass) = match rest.split_once(' ') {
+        Some((w, p)) => (w, p.trim()),
+        None => (rest, ""),
+    };
+    match who {
+        "guest" => {
+            *USER.get() = User::Guest;
+            println!("Now guest.");
+        }
+        "root" => {
+            if pass == ROOT_PASSWORD {
+                *USER.get() = User::Root;
+                println!("Now root.");
+            } else {
+                cprintln!(0x0C, "su: wrong password");
+            }
+        }
+        _ => println!("Usage: su guest   or   su root <password>"),
+    }
+}
+
+fn cmd_chmod(rest: &str) {
+    let (name, mode) = match rest.split_once(' ') {
+        Some((n, m)) => (n, m.trim()),
+        None => (rest, ""),
+    };
+    let ro = match mode {
+        "ro" => true,
+        "rw" => false,
+        _ => {
+            println!("Usage: chmod <name> ro|rw   (root only)");
+            return;
+        }
+    };
+    match vfs::set_readonly(name, ro) {
+        Ok(()) => println!("'{}' is now {}", name, mode),
+        Err(e) => vfs_err(e),
+    }
+}
+
+/// Cetak hasil satu percobaan akses di baris yang sama dengan langkahnya.
+fn show_result(r: Result<(), vfs::Error>) {
+    match r {
+        Ok(()) => cprintln!(0x0A, " -> ALLOWED"),
+        Err(e) => cprintln!(0x0C, " -> DENIED ({})", e.text()),
+    }
+}
+
+fn cmd_accesstest() {
+    clear_console();
+    println!("== Access control test ==");
+    let before = *USER.get(); // user semula, dikembalikan di akhir
+
+    *USER.get() = User::Root; // bersihkan sisa test sebelumnya
+    let _ = vfs::delete("secret.txt");
+
+    *USER.get() = User::Guest;
+    print!("1. guest: create + write secret.txt");
+    let _ = vfs::create("secret.txt");
+    show_result(vfs::write("secret.txt", b"top secret", false).map(|_| ()));
+
+    *USER.get() = User::Root;
+    print!("2. root : chmod secret.txt ro");
+    show_result(vfs::set_readonly("secret.txt", true));
+
+    *USER.get() = User::Guest;
+    println!("3. guest: read secret.txt");
+    print_file("secret.txt");
+    print!("4. guest: write secret.txt");
+    show_result(vfs::write("secret.txt", b"hacked", false).map(|_| ()));
+    print!("5. guest: rm secret.txt");
+    show_result(vfs::delete("secret.txt"));
+    print!("6. guest: chmod secret.txt rw");
+    show_result(vfs::set_readonly("secret.txt", false));
+
+    *USER.get() = User::Root;
+    print!("7. root : write secret.txt");
+    show_result(vfs::write("secret.txt", b"edited by root", false).map(|_| ()));
+    print!("8. root : rm secret.txt");
+    show_result(vfs::delete("secret.txt"));
+
+    *USER.get() = before;
+}
+
+>>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -1122,7 +1842,7 @@ fn run_command(line: &str) {
         None => (line, ""),
     };
 
-    match cmd {
+        match cmd {
         "help" => cmd_help(),
         "clear" => clear_console(),
         "about" => cmd_about(),
@@ -1131,7 +1851,32 @@ fn run_command(line: &str) {
         "threads" => cmd_threads(),
         "demo" => cmd_demo(),
         "preempt" => cmd_preempt(),
+<<<<<<< HEAD
         "reboot" => reboot(),
+=======
+        "meminfo" => print_meminfo(),
+        "alloc" => cmd_alloc(rest),
+        "free" => cmd_free(rest),
+        "memtest" => cmd_memtest(),
+        "ls" => cmd_ls(),
+        "touch" => cmd_touch(rest),
+        "write" => cmd_write(rest, false),
+        "append" => cmd_write(rest, true),
+        "cat" => cmd_cat(rest),
+        "rm" => cmd_rm(rest),
+        "vfstest" => cmd_vfstest(),
+        "whoami" => cmd_whoami(),
+        "su" => cmd_su(rest),
+        "chmod" => cmd_chmod(rest),
+        "accesstest" => cmd_accesstest(),
+        "reboot" => {
+            if is_root() {
+                reboot()
+            } else {
+                cprintln!(0x0C, "Error: permission denied (reboot needs root)");
+            }
+        }
+>>>>>>> 93693e1cfb4bce132f3f2de07eeee070b13a2797
         _ => cprintln!(0x0C, "Unknown command: '{}'. Type 'help'.", cmd),
     }
 }
