@@ -1183,6 +1183,35 @@ mod allocator {
 }
 
 // ===========================================================================
+// PART 5d: users + access control (requirement 8)
+// ===========================================================================
+// Dua user: guest (default) dan root. File bertanda read-only hanya boleh
+// diubah/dihapus oleh root. Pengecekan dilakukan di dalam vfs (kernel),
+// jadi shell tidak bisa melewatinya.
+
+#[derive(Clone, Copy, PartialEq)]
+enum User {
+    Root,
+    Guest,
+}
+
+impl User {
+    fn name(self) -> &'static str {
+        match self {
+            User::Root => "root",
+            User::Guest => "guest",
+        }
+    }
+}
+
+const ROOT_PASSWORD: &str = "jabar";
+static USER: Global<User> = Global::new(User::Guest);
+
+fn is_root() -> bool {
+    *USER.get() == User::Root
+}
+
+// ===========================================================================
 // PART 5c: RAM file system (requirement 7)
 // ===========================================================================
 // A flat table of up to 16 files. The file NAME lives in the table; the file
@@ -1191,7 +1220,7 @@ mod allocator {
 // Everything is in RAM, so all files disappear when the computer restarts.
 
 mod vfs {
-    use super::{allocator, without_interrupts, Global};
+     use super::{allocator, is_root, without_interrupts, Global}; // 8
 
     pub const MAX_FILES: usize = 16; // rows in the file table
     pub const NAME_MAX: usize = 16; // longest file name
@@ -1205,12 +1234,12 @@ mod vfs {
         name_len: usize,
         data: *mut u8, // where the content is in the heap (null = empty file)
         len: usize,    // content size in bytes
+        readonly: bool, // 8
     }
 
-    const EMPTY: File =
-        File { used: false, name: [0; NAME_MAX], name_len: 0, data: core::ptr::null_mut(), len: 0 };
-
-    static FILES: Global<[File; MAX_FILES]> = Global::new([EMPTY; MAX_FILES]);
+   const EMPTY: File =
+        File { used: false, name: [0; NAME_MAX], name_len: 0, data: core::ptr::null_mut(), len: 0, readonly: false };
+    static FILES: Global<[File; MAX_FILES]> = Global::new([EMPTY; MAX_FILES]); // 8
 
     #[derive(Clone, Copy, PartialEq)]
     pub enum Error {
@@ -1219,6 +1248,7 @@ mod vfs {
         TableFull,
         NameInvalid,
         TooBig,
+        Denied, // 8
         NoMemory,
     }
 
@@ -1231,6 +1261,7 @@ mod vfs {
                 Error::NameInvalid => "invalid name (1-16 visible characters, no spaces)",
                 Error::TooBig => "file too large (max 1024 bytes)",
                 Error::NoMemory => "out of memory (heap is full)",
+                Error::Denied => "permission denied", // 8
             }
         }
     }
@@ -1276,6 +1307,9 @@ mod vfs {
         without_interrupts(|| -> Result<usize, Error> {
             let files = FILES.get();
             let i = find(files, name).ok_or(Error::NotFound)?;
+            if files[i].readonly && !is_root() { // 8
+                return Err(Error::Denied);       // 8
+            }                                    // 8
             let old_len = if append { files[i].len } else { 0 };
             let new_len = old_len + text.len();
             if new_len > FILE_MAX {
@@ -1324,6 +1358,9 @@ mod vfs {
         without_interrupts(|| -> Result<(), Error> {
             let files = FILES.get();
             let i = find(files, name).ok_or(Error::NotFound)?;
+            if files[i].readonly && !is_root() { // 8
+                return Err(Error::Denied);       // 8
+            }                                    // 8
             if !files[i].data.is_null() {
                 allocator::free(files[i].data);
             }
@@ -1332,29 +1369,45 @@ mod vfs {
         })
     }
 
-    /// Info about table row `i` (used by 'ls'): (name length, content size).
-    pub fn entry(i: usize, name_out: &mut [u8; NAME_MAX]) -> Option<(usize, usize)> {
-        without_interrupts(|| -> Option<(usize, usize)> {
+    /// CHMOD: hanya root yang boleh mengubah mode file. // 8
+    pub fn set_readonly(name: &str, ro: bool) -> Result<(), Error> {
+        without_interrupts(|| -> Result<(), Error> {
+            if !is_root() {
+                return Err(Error::Denied);
+            }
+            let files = FILES.get();
+            let i = find(files, name).ok_or(Error::NotFound)?;
+            files[i].readonly = ro;
+            Ok(())
+        })
+    }
+
+    // 8
+    pub fn entry(i: usize, name_out: &mut [u8; NAME_MAX]) -> Option<(usize, usize, bool)> {
+        without_interrupts(|| -> Option<(usize, usize, bool)> {
             let files = FILES.get();
             if i >= MAX_FILES || !files[i].used {
                 return None;
             }
             let f = files[i];
             name_out[..f.name_len].copy_from_slice(&f.name[..f.name_len]);
-            Some((f.name_len, f.len))
+            Some((f.name_len, f.len, f.readonly))
         })
-    }
-}
+    } 
+}   
 
 // ===========================================================================
 // PART 6: the shell / CLI (requirement 1)
 // ===========================================================================
 
+// 8
 fn prompt() {
-    set_color(0x0A); // light green
-    print!("jabar> ");
+    let root = is_root();
+    set_color(if root { 0x0C } else { 0x0A });
+    print!("{}@jabar{} ", USER.get().name(), if root { "#" } else { ">" });
     set_color(0x07);
 }
+
 
 fn cmd_help() {
     println!("Commands:");
@@ -1377,7 +1430,12 @@ fn cmd_help() {
     println!("  cat <f>       show the content of a file");
     println!("  rm <f>        delete a file");
     println!("  vfstest       automatic CRUD test of the file system");
-    println!("  reboot        restart the computer");
+    println!("  whoami        show the current user");  // 8
+    println!("  su <u> [pw]   switch user: su guest / su root jabar");  // 8
+    println!("  chmod <f> <m> ro|rw, root only (read-only files)");  // 8
+    println!("  accesstest    automatic access-control test");  // 8
+    println!("  reboot        restart (root only)");  // 8
+    
 }
 
 fn cmd_about() {
@@ -1577,14 +1635,20 @@ fn print_file(name: &str) {
     }
 }
 
+// 8
 fn cmd_ls() {
     let mut count = 0;
     let mut total = 0;
-    println!("NAME             SIZE");
+    println!("NAME             SIZE   MODE");
     for i in 0..vfs::MAX_FILES {
         let mut name = [0u8; vfs::NAME_MAX];
-        if let Some((nl, size)) = vfs::entry(i, &mut name) {
-            println!("{:<16} {}", core::str::from_utf8(&name[..nl]).unwrap_or("?"), size);
+        if let Some((nl, size, ro)) = vfs::entry(i, &mut name) {
+            println!(
+                "{:<16} {:<6} {}",
+                core::str::from_utf8(&name[..nl]).unwrap_or("?"),
+                size,
+                if ro { "ro" } else { "rw" }
+            );
             count += 1;
             total += size;
         }
@@ -1668,6 +1732,96 @@ fn cmd_vfstest() {
     print_meminfo();
 }
 
+// protection commands (requirement 8) 
+fn cmd_whoami() {
+    println!("{}", USER.get().name());
+}
+
+fn cmd_su(rest: &str) {
+    let (who, pass) = match rest.split_once(' ') {
+        Some((w, p)) => (w, p.trim()),
+        None => (rest, ""),
+    };
+    match who {
+        "guest" => {
+            *USER.get() = User::Guest;
+            println!("Now guest.");
+        }
+        "root" => {
+            if pass == ROOT_PASSWORD {
+                *USER.get() = User::Root;
+                println!("Now root.");
+            } else {
+                cprintln!(0x0C, "su: wrong password");
+            }
+        }
+        _ => println!("Usage: su guest   or   su root <password>"),
+    }
+}
+
+fn cmd_chmod(rest: &str) {
+    let (name, mode) = match rest.split_once(' ') {
+        Some((n, m)) => (n, m.trim()),
+        None => (rest, ""),
+    };
+    let ro = match mode {
+        "ro" => true,
+        "rw" => false,
+        _ => {
+            println!("Usage: chmod <name> ro|rw   (root only)");
+            return;
+        }
+    };
+    match vfs::set_readonly(name, ro) {
+        Ok(()) => println!("'{}' is now {}", name, mode),
+        Err(e) => vfs_err(e),
+    }
+}
+
+/// Cetak hasil satu percobaan akses di baris yang sama dengan langkahnya.
+fn show_result(r: Result<(), vfs::Error>) {
+    match r {
+        Ok(()) => cprintln!(0x0A, " -> ALLOWED"),
+        Err(e) => cprintln!(0x0C, " -> DENIED ({})", e.text()),
+    }
+}
+
+fn cmd_accesstest() {
+    clear_console();
+    println!("== Access control test ==");
+    let before = *USER.get(); // user semula, dikembalikan di akhir
+
+    *USER.get() = User::Root; // bersihkan sisa test sebelumnya
+    let _ = vfs::delete("secret.txt");
+
+    *USER.get() = User::Guest;
+    print!("1. guest: create + write secret.txt");
+    let _ = vfs::create("secret.txt");
+    show_result(vfs::write("secret.txt", b"top secret", false).map(|_| ()));
+
+    *USER.get() = User::Root;
+    print!("2. root : chmod secret.txt ro");
+    show_result(vfs::set_readonly("secret.txt", true));
+
+    *USER.get() = User::Guest;
+    println!("3. guest: read secret.txt");
+    print_file("secret.txt");
+    print!("4. guest: write secret.txt");
+    show_result(vfs::write("secret.txt", b"hacked", false).map(|_| ()));
+    print!("5. guest: rm secret.txt");
+    show_result(vfs::delete("secret.txt"));
+    print!("6. guest: chmod secret.txt rw");
+    show_result(vfs::set_readonly("secret.txt", false));
+
+    *USER.get() = User::Root;
+    print!("7. root : write secret.txt");
+    show_result(vfs::write("secret.txt", b"edited by root", false).map(|_| ()));
+    print!("8. root : rm secret.txt");
+    show_result(vfs::delete("secret.txt"));
+
+    *USER.get() = before;
+}
+
 fn run_command(line: &str) {
     let line = line.trim();
     if line.is_empty() {
@@ -1678,7 +1832,7 @@ fn run_command(line: &str) {
         None => (line, ""),
     };
 
-    match cmd {
+        match cmd {
         "help" => cmd_help(),
         "clear" => clear_console(),
         "about" => cmd_about(),
@@ -1698,7 +1852,17 @@ fn run_command(line: &str) {
         "cat" => cmd_cat(rest),
         "rm" => cmd_rm(rest),
         "vfstest" => cmd_vfstest(),
-        "reboot" => reboot(),
+        "whoami" => cmd_whoami(),
+        "su" => cmd_su(rest),
+        "chmod" => cmd_chmod(rest),
+        "accesstest" => cmd_accesstest(),
+        "reboot" => {
+            if is_root() {
+                reboot()
+            } else {
+                cprintln!(0x0C, "Error: permission denied (reboot needs root)");
+            }
+        }
         _ => cprintln!(0x0C, "Unknown command: '{}'. Type 'help'.", cmd),
     }
 }
