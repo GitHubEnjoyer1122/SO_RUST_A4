@@ -51,13 +51,6 @@ fn io_wait() {
     outb(0x80, 0);
 }
 
-/// Crude delay for the boot animation (before the timer is useful).
-fn busy_wait(loops: u64) {
-    for _ in 0..loops {
-        core::hint::spin_loop();
-    }
-}
-
 /// Stop the CPU until the next interrupt arrives (saves power, never spins).
 fn halt() {
     unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -160,18 +153,56 @@ fn draw_frame(color: u8) {
 // A console with a cursor (like a terminal) + print!/println! macros
 // ---------------------------------------------------------------------------
 
+// Scrollback: the screen only has 25 rows, so every line that scrolls off the
+// top is saved here. PgUp/PgDn let the user look at it again (like a terminal).
+const HIST_LINES: usize = 300; // how many old lines we remember
+const VIEW_ROWS: usize = HEIGHT - 1; // while scrolling, the last row is a status bar
+
 struct Console {
     row: usize,
     col: usize,
     color: u8,
+    hist: [[u16; WIDTH]; HIST_LINES], // old lines, a ring buffer (char | color << 8)
+    hist_len: usize,                  // how many lines are stored
+    hist_head: usize,                 // where the next old line is written
+    view: usize,                      // 0 = normal, N = looking N lines back
+    live: [u16; WIDTH * HEIGHT],      // copy of the normal screen while looking back
+}
+
+/// A tiny text buffer so we can format the status bar without an allocator.
+struct LineBuf {
+    b: [u8; WIDTH],
+    n: usize,
+}
+
+impl fmt::Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for &x in s.as_bytes() {
+            if self.n < WIDTH {
+                self.b[self.n] = x;
+                self.n += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Console {
     const fn new() -> Self {
-        Console { row: 0, col: 0, color: 0x07 } // light gray on black
+        Console {
+            row: 0,
+            col: 0,
+            color: 0x07, // light gray on black
+            hist: [[0; WIDTH]; HIST_LINES],
+            hist_len: 0,
+            hist_head: 0,
+            view: 0,
+            live: [0; WIDTH * HEIGHT],
+        }
     }
 
     fn write_byte(&mut self, byte: u8) {
+        self.leave_view(); // new output always brings us back to the normal screen
         match byte {
             b'\n' => self.new_line(),
             8 => self.backspace(),
@@ -206,6 +237,7 @@ impl Console {
 
     /// Move every line up by one and blank the last line.
     fn scroll(&mut self) {
+        self.push_history(); // remember the line that is about to disappear
         for row in 1..HEIGHT {
             for col in 0..WIDTH {
                 let (ch, attr) = get(row, col);
@@ -214,6 +246,109 @@ impl Console {
         }
         for col in 0..WIDTH {
             put(HEIGHT - 1, col, b' ', self.color);
+        }
+    }
+
+    /// Save the top screen row into the history ring buffer.
+    fn push_history(&mut self) {
+        let mut line = [0u16; WIDTH];
+        for col in 0..WIDTH {
+            let (ch, attr) = get(0, col);
+            line[col] = ch as u16 | ((attr as u16) << 8);
+        }
+        self.hist[self.hist_head] = line;
+        self.hist_head = (self.hist_head + 1) % HIST_LINES;
+        if self.hist_len < HIST_LINES {
+            self.hist_len += 1;
+        }
+    }
+
+    /// Line number `v` of "history followed by the normal screen" (0 = oldest).
+    fn virtual_line(&self, v: usize) -> [u16; WIDTH] {
+        if v < self.hist_len {
+            self.hist[(self.hist_head + HIST_LINES - self.hist_len + v) % HIST_LINES]
+        } else {
+            let r = v - self.hist_len;
+            let mut out = [0u16; WIDTH];
+            out.copy_from_slice(&self.live[r * WIDTH..(r + 1) * WIDTH]);
+            out
+        }
+    }
+
+    /// Draw the window that is `self.view` lines back, plus the status bar.
+    fn render_view(&mut self) {
+        let total = self.hist_len + HEIGHT;
+        let start = total - self.view - VIEW_ROWS;
+        for r in 0..VIEW_ROWS {
+            let line = self.virtual_line(start + r);
+            for c in 0..WIDTH {
+                put(r, c, line[c] as u8, (line[c] >> 8) as u8);
+            }
+        }
+        let mut bar = LineBuf { b: [b' '; WIDTH], n: 0 };
+        let _ = fmt::Write::write_fmt(
+            &mut bar,
+            format_args!(
+                " SCROLLBACK: lines {}-{} of {} | PgUp/PgDn/Up/Down = scroll | End = back to prompt",
+                start + 1,
+                start + VIEW_ROWS,
+                total
+            ),
+        );
+        for c in 0..WIDTH {
+            put(HEIGHT - 1, c, bar.b[c], 0x70); // black on light gray
+        }
+        let hidden = (HEIGHT * WIDTH) as u16; // a cursor position off the screen = hidden
+        outb(0x3D4, 0x0F);
+        outb(0x3D5, (hidden & 0xFF) as u8);
+        outb(0x3D4, 0x0E);
+        outb(0x3D5, (hidden >> 8) as u8);
+    }
+
+    /// Look further back (up = true) or come forward again (up = false).
+    fn scroll_view(&mut self, up: bool, amount: usize) {
+        if up {
+            if self.hist_len == 0 {
+                return; // nothing has scrolled off yet
+            }
+            if self.view == 0 {
+                for row in 0..HEIGHT {
+                    for col in 0..WIDTH {
+                        let (ch, attr) = get(row, col);
+                        self.live[row * WIDTH + col] = ch as u16 | ((attr as u16) << 8);
+                    }
+                }
+            }
+            self.view = (self.view + amount).min(self.hist_len + 1);
+            self.render_view();
+        } else {
+            if self.view == 0 {
+                return;
+            }
+            self.view = self.view.saturating_sub(amount);
+            if self.view == 0 {
+                self.restore_live();
+            } else {
+                self.render_view();
+            }
+        }
+    }
+
+    /// Put the normal screen back (after looking at the history).
+    fn restore_live(&mut self) {
+        for row in 0..HEIGHT {
+            for col in 0..WIDTH {
+                let v = self.live[row * WIDTH + col];
+                put(row, col, v as u8, (v >> 8) as u8);
+            }
+        }
+        self.view = 0;
+        self.update_cursor();
+    }
+
+    fn leave_view(&mut self) {
+        if self.view > 0 {
+            self.restore_live();
         }
     }
 
@@ -275,10 +410,18 @@ fn print_raw(byte: u8) {
     });
 }
 
+/// Scroll the history view (called by the keyboard code for PgUp/PgDn/...).
+fn scroll_view(up: bool, amount: usize) {
+    without_interrupts(|| CONSOLE.get().scroll_view(up, amount));
+}
+
 /// Wipe the screen and put the cursor back at the top-left corner.
 fn clear_console() {
     without_interrupts(|| {
         let c = CONSOLE.get();
+        c.view = 0; // we wipe the screen anyway, no need to restore it
+        c.hist_len = 0; // a cleared screen also forgets the old lines
+        c.hist_head = 0;
         clear(0x07);
         c.row = 0;
         c.col = 0;
@@ -342,6 +485,18 @@ fn poll_char() -> Option<u8> {
     }
     if kb.extended {
         kb.extended = false;
+        if code & 0x80 == 0 {
+            // special keys: look through the lines that scrolled off the screen
+            match code {
+                0x49 => scroll_view(true, 20),  // Page Up
+                0x51 => scroll_view(false, 20), // Page Down
+                0x48 => scroll_view(true, 1),   // Up arrow
+                0x50 => scroll_view(false, 1),  // Down arrow
+                0x47 => scroll_view(true, 100_000), // Home: oldest line
+                0x4F => scroll_view(false, 100_000), // End: back to the prompt
+                _ => {}
+            }
+        }
         return None;
     }
 
@@ -972,17 +1127,17 @@ fn loading_bar(row: usize) {
     }
     for i in 0..width {
         put(row, col + 1 + i, BLOCK_FULL, 0x0A); // fill it up: light green
-        busy_wait(1_000_000);
+        sleep(2); // 2 timer ticks = 20 ms per step, 40 steps = 0.8 s on any computer
     }
 }
 
-// ASCII art banner ("JABAR OS"). Raw byte strings so backslashes need no escaping.
+// ASCII art banner ("TETRA"). Raw byte strings so backslashes need no escaping.
 static BANNER: [&[u8]; 5] = [
-    br"     _   _    ____    _    ____     ___  ____  ",
-    br"    | | / \  | __ )  / \  |  _ \   / _ \/ ___| ",
-    br" _  | |/ _ \ |  _ \ / _ \ | |_) | | | | \___ \ ",
-    br"| |_| / ___ \| |_) / ___ \|  _ <  | |_| |___) |",
-    br" \___/_/   \_\____/_/   \_\_| \_\  \___/|____/ ",
+    br" _____ _____ _____ ____      _    ",
+    br"|_   _| ____|_   _|  _ \    / \   ",
+    br"  | | |  _|   | | | |_) |  / _ \  ",
+    br"  | | | |___  | | |  _ <  / ___ \ ",
+    br"  |_| |_____| |_| |_| \_\/_/   \_\",
 ];
 static BANNER_COLORS: [u8; 5] = [0x0F, 0x0B, 0x0B, 0x03, 0x03];
 
@@ -993,7 +1148,7 @@ fn boot_screen() {
     for (i, line) in BANNER.iter().enumerate() {
         print_centered(3 + i, line, BANNER_COLORS[i]);
     }
-    print_centered(9, b"JABAR OS - a tiny operating system in Rust", 0x0E);
+    print_centered(9, b"Tetra - a tiny operating system in Rust", 0x0E);
 
     status(12, b"VGA text mode ready");
     status(13, b"PS/2 keyboard driver ready");
@@ -1002,7 +1157,7 @@ fn boot_screen() {
 
     loading_bar(18);
 
-    print_centered(21, b"Welcome to JABAR OS!", 0x0F);
+    print_centered(21, b"Welcome to Tetra!", 0x0F);
     print_centered(22, b"Press any key to open the shell", 0x07);
 
     read_char();
@@ -1011,6 +1166,10 @@ fn boot_screen() {
 // ===========================================================================
 // NO 4: Sinkronisasi (mutex)
 // ===========================================================================
+
+// Test switch: when true, every mutex deliberately "forgets" to refuse, so we
+// can prove that the tests really notice a broken mutex (command: synctest broken).
+static BROKEN_MUTEX: Global<bool> = Global::new(false);
 
 struct Mutex {
     name: &'static str,
@@ -1026,7 +1185,7 @@ impl Mutex {
         without_interrupts(|| {
             let me = SCHED.get().current;
             let owner = self.owner.get();
-            if owner.is_some() {
+            if owner.is_some() && !*BROKEN_MUTEX.get() {
                 false
             } else {
                 *owner = Some(me);
@@ -1111,10 +1270,14 @@ fn run_counter_round(with_lock: bool) -> u64 {
     *SHARED_COUNTER.get()
 }
 
-fn cmd_synctest() {
+fn cmd_synctest(arg: &str) {
+    let broken = arg == "broken";
     clear_console();
     let expected = 2 * SYNC_ROUNDS;
     println!("== Synchronization test: 2 threads x {} increments ==", SYNC_ROUNDS);
+    if broken {
+        cprintln!(0x0E, "(BROKEN MODE: mutex sabotaged on purpose, the test must FAIL)");
+    }
     println!("Expected final counter = {}", expected);
     println!();
 
@@ -1128,11 +1291,22 @@ fn cmd_synctest() {
     println!();
 
     println!("2. WITH mutex (lock before read, unlock after write):");
+    *BROKEN_MUTEX.get() = broken;
     let r2 = run_counter_round(true);
+    *BROKEN_MUTEX.get() = false;
     if r2 == expected {
         cprintln!(0x0A, "   counter = {}  <- CONSISTENT, no update lost", r2);
     } else {
-        cprintln!(0x0C, "   counter = {}  <- unexpected!", r2);
+        cprintln!(0x0C, "   counter = {}  <- {} updates lost even WITH the lock", r2, expected - r2);
+    }
+    println!();
+
+    if r1 == expected {
+        cprintln!(0x0E, "VERDICT: INCONCLUSIVE - no race happened in step 1, run again");
+    } else if r2 == expected {
+        cprintln!(0x0A, "VERDICT: PASS - race without lock, no loss with lock");
+    } else {
+        cprintln!(0x0C, "VERDICT: FAIL - THE MUTEX IS BROKEN (updates lost with lock)");
     }
 }
 
@@ -1187,11 +1361,13 @@ fn owner_text(m: &Mutex) -> &'static str {
     }
 }
 
-fn cmd_deadlock() {
-    clear_console();
-    println!("== Deadlock demo ==");
+fn cmd_deadlock(arg: &str) {
+    let broken = arg == "broken";
 
-    println!("1. X: lock A -> B     Y: lock B -> A   (opposite order)");
+    // ---- part 1: opposite lock order, a deadlock must happen ----
+    clear_console();
+    println!("== Deadlock demo, part 1/2 ==");
+    println!("X: lock A -> B     Y: lock B -> A   (opposite order)");
     reap_terminated();
     LOCK_A.force_unlock();
     LOCK_B.force_unlock();
@@ -1204,20 +1380,46 @@ fn cmd_deadlock() {
     cprintln!(0x0E, "   Snapshot: A held by {}, B held by {}", owner_text(&LOCK_A), owner_text(&LOCK_B));
     cmd_threads();
     wait_for_threads();
-    cprintln!(0x0C, "   => DEADLOCK: X waits for B, Y waits for A (circular wait).");
-    cprintln!(0x07, "      (the kernel broke it with a timeout)");
+    let deadlock_seen = without_interrupts(|| *STUCK_COUNT.get()) >= 2;
+    if deadlock_seen {
+        cprintln!(0x0C, "   => DEADLOCK: X waits for B, Y waits for A (circular wait).");
+        cprintln!(0x07, "      (the kernel broke it with a timeout)");
+    } else {
+        cprintln!(0x0A, "   => No deadlock happened this time.");
+    }
     println!();
 
-    println!("2. Fix: both threads lock A first, then B (fixed order)");
+    // ---- part 2: the fix (or, in broken mode, NO fix) ----
+    if broken {
+        println!("== Part 2/2 (BROKEN MODE): fix NOT applied, opposite order again ==");
+    } else {
+        println!("== Part 2/2: fix = both lock A first, then B ==");
+    }
     reap_terminated();
     LOCK_A.force_unlock();
     LOCK_B.force_unlock();
-    if spawn("X", dl_x).is_none() || spawn("Y", dl_y_good).is_none() {
+    *STUCK_COUNT.get() = 0;
+    let y: fn() = if broken { dl_y_bad } else { dl_y_good };
+    if spawn("X", dl_x).is_none() || spawn("Y", y).is_none() {
         println!("No free thread slot!");
         return;
     }
     wait_for_threads();
-    cprintln!(0x0A, "   => No circular wait possible: both finished.");
+    let fixed = without_interrupts(|| *STUCK_COUNT.get()) == 0;
+    if fixed {
+        cprintln!(0x0A, "   => No circular wait possible: both finished.");
+    } else {
+        cprintln!(0x0C, "   => STILL STUCK: the fix does not work.");
+    }
+    println!();
+    if !deadlock_seen {
+        cprintln!(0x0E, "VERDICT: INCONCLUSIVE - part 1 did not deadlock, run again");
+    } else if fixed {
+        cprintln!(0x0A, "VERDICT: PASS - deadlock reproduced, then prevented by lock order");
+    } else {
+        cprintln!(0x0C, "VERDICT: FAIL - the deadlock fix is BROKEN (still stuck)");
+    }
+    cprintln!(0x0E, "Tip: PgUp/PgDn scroll back to part 1, End = back to prompt.");
 }
 
 // ===========================================================================
@@ -1416,7 +1618,7 @@ impl User {
     }
 }
 
-const ROOT_PASSWORD: &str = "jabar";
+const ROOT_PASSWORD: &str = "tetra";
 static USER: Global<User> = Global::new(User::Guest);
 
 fn is_root() -> bool {
@@ -1616,40 +1818,60 @@ mod vfs {
 fn prompt() {
     let root = is_root();
     set_color(if root { 0x0C } else { 0x0A });
-    print!("{}@jabar{} ", USER.get().name(), if root { "#" } else { ">" });
+    print!("{}@tetra{} ", USER.get().name(), if root { "#" } else { ">" });
     set_color(0x07);
 }
 
 
 fn cmd_help() {
-    println!("Commands:");
-    println!("  help          show this list");
-    println!("  clear         clear the screen");
-    println!("  about         information about this OS");
-    println!("  echo <text>   print the text back");
-    println!("  uptime        time since boot (counted by the timer)");
-    println!("  threads       show the thread table, states and CPU ticks");
-    println!("  demo          2 threads that sleep/yield: shows state changes");
-    println!("  preempt       3 threads that never yield: the timer switches them");
-    println!("  meminfo       show heap usage (used / free / blocks)");
-    println!("  alloc <n>     allocate n bytes from the heap");
-    println!("  free <id>     free a block made with alloc");
-    println!("  memtest       automatic allocator test incl. out of memory");
-    println!("  ls            list files in the RAM disk");
-    println!("  touch <f>     create an empty file");
-    println!("  write <f> <t> replace the content of a file");
-    println!("  append <f> <t> add text to the end of a file");
-    println!("  cat <f>       show the content of a file");
-    println!("  rm <f>        delete a file");
-    println!("  vfstest       automatic CRUD test of the file system");
-    println!("  whoami        show the current user");  // 8
-    println!("  su <u> [pw]   switch user: su guest / su root jabar");  // 8
-    println!("  chmod <f> <m> ro|rw, root only (read-only files)");  // 8
-    println!("  accesstest    automatic access-control test");  // 8
-    println!("  reboot        restart (root only)");  // 8
-    println!("  synctest      no 4: race condition vs mutex");
-    println!("  deadlock      no 5: deadlock + the fix");
-    
+    // Lines starting with '#' are group headers (printed in color).
+    let lines: &[&str] = &[
+        "#[1] Basics: boot + command line",
+        "  help          show this list",
+        "  clear         clear the screen",
+        "  about         information about this OS",
+        "  echo <text>   print the text back",
+        "  uptime        time since boot (counted by the timer)",
+        "#[2-3] Threads + preemptive scheduler",
+        "  threads       show the thread table, states and CPU ticks",
+        "  demo          2 threads that sleep/yield: shows the 5 states",
+        "  preempt       3 threads that never yield: the timer switches them",
+        "#[4] Mutex + race condition",
+        "  synctest          race without mutex vs consistent with mutex",
+        "  synctest broken   same, but the mutex is sabotaged: must say FAIL",
+        "#[5] Deadlock + fix",
+        "  deadlock          deadlock, then the fix (lock order)",
+        "  deadlock broken   same, but the fix is skipped: must say FAIL",
+        "#[6] Memory allocator",
+        "  meminfo       show heap usage (used / free / blocks)",
+        "  alloc <n>     allocate n bytes from the heap",
+        "  free <id>     free a block made with alloc",
+        "  memtest       automatic allocator test incl. out of memory",
+        "#[7] RAM disk file system",
+        "  ls            list files",
+        "  touch <f>     create an empty file",
+        "  write <f> <t> replace the content of a file",
+        "  append <f> <t> add text to the end of a file",
+        "  cat <f>       show the content of a file",
+        "  rm <f>        delete a file",
+        "  vfstest       automatic CRUD test of the file system",
+        "#[8] Protection + access rights",
+        "  whoami        show the current user",
+        "  su <u> [pw]   switch user: su guest / su root tetra",
+        "  chmod <f> <m> ro|rw, root only (read-only files)",
+        "  accesstest    automatic access-control test",
+        "  reboot        restart (root only)",
+    ];
+    clear_console();
+    println!("Commands, in the order of the requirements:");
+    for line in lines.iter() {
+        if let Some(header) = line.strip_prefix('#') {
+            cprintln!(0x0B, "{}", header);
+        } else {
+            println!("{}", line);
+        }
+    }
+    cprintln!(0x0E, "Tip: PgUp/PgDn (or Up/Down) scroll back, End = back to prompt.");
 }
 
 fn cmd_about() {
@@ -1661,7 +1883,7 @@ fn cmd_about() {
         println!();
     }
     set_color(0x07);
-    println!("JABAR OS - a tiny OS written in Rust");
+    println!("Tetra - a tiny OS written in Rust");
     println!("Features: VGA console, keyboard, CLI, threads, preemptive scheduler");
 }
 
@@ -1925,8 +2147,8 @@ fn cmd_vfstest() {
         Ok(()) => println!("   ok"),
         Err(e) => vfs_err(e),
     }
-    println!("2. WRITE 'hello jabar os'");
-    let _ = vfs::write("demo.txt", b"hello jabar os", false);
+    println!("2. WRITE 'hello tetra os'");
+    let _ = vfs::write("demo.txt", b"hello tetra os", false);
     println!("3. READ:");
     print_file("demo.txt");
     println!("4. UPDATE: append ' - updated'");
@@ -2070,8 +2292,8 @@ fn run_command(line: &str) {
         "su" => cmd_su(rest),
         "chmod" => cmd_chmod(rest),
         "accesstest" => cmd_accesstest(),
-        "synctest" => cmd_synctest(),
-        "deadlock" => cmd_deadlock(),
+        "synctest" => cmd_synctest(rest),
+        "deadlock" => cmd_deadlock(rest),
         "reboot" => {
             if is_root() {
                 reboot()
@@ -2085,7 +2307,7 @@ fn run_command(line: &str) {
 
 fn shell() -> ! {
     clear_console();
-    println!("Welcome to JABAR OS. Type 'help' for the list of commands.");
+    println!("Welcome to Tetra. Type 'help' for the list of commands.");
     println!();
 
     let mut buf = [0u8; 64]; // the line being typed
