@@ -11,3 +11,6 @@ panic = "abort"
 
 [dependencies]
 bootloader = "0.9.23"
+
+[lints.cargo]
+unused_dependencies = "allow"
