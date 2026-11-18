@@ -51,6 +51,14 @@ fn io_wait() {
     outb(0x80, 0);
 }
 
+/// Write a 16-bit value to an I/O port (outb writes 8 bits, this writes 16).
+fn outw(port: u16, value: u16) {
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value,
+             options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Stop the CPU until the next interrupt arrives (saves power, never spins).
 fn halt() {
     unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -909,6 +917,7 @@ fn spawn(name: &'static str, entry: fn()) -> Option<usize> {
         let (cs, ss) = segment_selectors();
 
         let stack_top = STACKS.get()[id].0.as_ptr() as u64 + STACK_SIZE as u64;
+        STACKS.get()[id].0.fill(0); // clean stack, so stack_peak() measures only this thread
         let frame = stack_top - FRAME_BYTES;
         let words = frame as *mut u64;
         unsafe {
@@ -1065,33 +1074,106 @@ fn worker_squares() {
     println!("    [squares] 2^2 added -> sum = 5");
 }
 
-const HOG_ROUNDS: u32 = 4;
-const HOG_PRINT_EVERY: u64 = 25; // ticks (250 ms)
+
+/// How many timer ticks the RUNNING thread has used the CPU so far.
+/// (Its own CPU time, not the wall clock: the wall clock keeps running while
+/// the other threads have their turn.)
+fn my_cpu_ticks() -> u64 {
+    without_interrupts(|| {
+        let s = SCHED.get();
+        s.threads[s.current].ticks_used
+    })
+}
 
 /// A CPU-hungry thread. It NEVER calls yield_now() or sleep(). It only
-/// busy-loops and prints a line every few ticks. If the screen shows A, B and C
-/// taking turns anyway, it is the timer interrupt (not the threads) doing it.
-fn hog(label: &'static str, color: u8) {
-    let mut last = ticks();
-    let mut round = 0;
-    while round < HOG_ROUNDS {
+/// busy-loops, and prints ONE line each time it gets the CPU (= one turn).
+/// A turn lasts one time slice, so turn N starts when the thread has used
+/// (N-1) x TIME_SLICE_TICKS of CPU. If the screen shows A, B and C taking
+/// turns anyway, it is the timer interrupt (not the threads) doing it.
+fn is_prime(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    let mut d = 2;
+    while d * d <= n {
+        if n % d == 0 {
+            return false;
+        }
+        d += 1;
+    }
+    true
+}
+
+/// How many steps the Collatz sequence of `n` needs to reach 1
+/// (n even -> n/2, n odd -> 3n+1).
+fn collatz_steps(mut n: u64) -> u64 {
+    let mut steps = 0;
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+        steps += 1;
+    }
+    steps
+}
+
+// How much work each thread must do. The work is FIXED, so the CPU time each
+// thread needs is DIFFERENT: it depends on how heavy its work is.
+const WORK_A: u64 = 600_000; // test the numbers 2..600000 for primes
+const WORK_B: u64 = 10_000_000; // add up the squares of 2..10000000
+const WORK_C: u64 = 300_000; // Collatz chain of every number 2..300000
+
+/// A CPU-hungry thread with a simple purpose. It NEVER calls yield_now() or
+/// sleep(): it keeps working until its job is done, and only the timer
+/// interrupt moves it off the CPU. It prints ONE line each time it gets the CPU.
+/// kind 0 = count primes, 1 = add up squares, 2 = find the longest Collatz chain.
+fn hog(label: &'static str, color: u8, kind: u8, limit: u64) {
+    let mut turn: u32 = 0;
+    let mut last_tick: u64 = 0;
+    let mut last_left: u32 = 0;
+    let mut n: u64 = 1; // the number being looked at
+    let mut result: u128 = 0; // u128 = a very big number, the sum of squares cannot overflow
+    while n < limit {
         let now = ticks();
-        if now >= last + HOG_PRINT_EVERY {
-            last = now;
-            round += 1;
-            cprintln!(color, "  [t={:>4}] thread {} is running   (round {}/{})", now, label, round, HOG_ROUNDS);
+        if now != last_tick {
+            // once per tick, look at the scheduler's countdown of my quantum
+            last_tick = now;
+            let left = without_interrupts(|| SCHED.get().slice_left);
+            // the countdown goes DOWN every tick; if it went UP, the scheduler
+            // has started a fresh quantum for me = a new turn (even if no other
+            // thread was waiting, so there was nobody to switch to)
+            if turn == 0 || left > last_left {
+                turn += 1;
+                cprintln!(color, "  [{:>5} ms] thread {} is running   (turn {}, CPU used {} ms)", ms(now), label, turn, ms(my_cpu_ticks()));
+            }
+            last_left = left;
+        }
+        // the real work: look at one more number
+        n += 1;
+        match kind {
+            0 => {
+                if is_prime(n) {
+                    result += 1;
+                }
+            }
+            1 => result += (n as u128) * (n as u128),
+            _ => result = result.max(collatz_steps(n) as u128),
         }
     }
+    let what = match kind {
+        0 => "primes found",
+        1 => "sum of squares",
+        _ => "longest Collatz chain",
+    };
+    cprintln!(color, "  thread {}: {} = {} (numbers 2..{})", label, what, result, limit);
 }
 
 fn hog_a() {
-    hog("A", 0x0B);
+    hog("A", 0x0B, 0, WORK_A); // counts primes
 }
 fn hog_b() {
-    hog("B", 0x0E);
+    hog("B", 0x0E, 1, WORK_B); // adds up squares
 }
 fn hog_c() {
-    hog("C", 0x0A);
+    hog("C", 0x0A, 2, WORK_C); // longest Collatz chain
 }
 
 fn any_other_thread_alive() -> bool {
@@ -1860,6 +1942,7 @@ fn cmd_help() {
         "  su <u> [pw]   switch user: su guest / su root tetra",
         "  chmod <f> <m> ro|rw, root only (read-only files)",
         "  accesstest    automatic access-control test",
+        "  exit          shut down and power off (root only), also: shutdown",
         "  reboot        restart (root only)",
     ];
     clear_console();
@@ -1887,17 +1970,92 @@ fn cmd_about() {
     println!("Features: VGA console, keyboard, CLI, threads, preemptive scheduler");
 }
 
+/// Shut the computer down, like "shutdown" on a real OS.
+fn cmd_exit() {
+    if !is_root() {
+        cprintln!(0x0C, "Error: permission denied (exit/shutdown needs root)");
+        return;
+    }
+    cprintln!(0x0E, "Shutting down Tetra...");
+
+    // 1. stop every thread except the shell (the one running this command)
+    let mut stopped = 0;
+    without_interrupts(|| {
+        for i in 1..MAX_THREADS {
+            if matches!(state_of(i), State::New | State::Ready | State::Running | State::Waiting) {
+                set_state(i, State::Terminated);
+                stopped += 1;
+            }
+        }
+    });
+    println!("  [1/3] stopped {} running thread(s)", stopped);
+
+    // 2. the RAM disk only lives in RAM, so everything in it is lost at power off
+    let mut files = 0;
+    for i in 0..vfs::MAX_FILES {
+        let mut name = [0u8; vfs::NAME_MAX];
+        if vfs::entry(i, &mut name).is_some() {
+            files += 1;
+        }
+    }
+    println!("  [2/3] RAM disk: {} file(s) will be erased (RAM is wiped at power off)", files);
+
+    // 3. say how long we were running
+    let t = ticks();
+    println!("  [3/3] total uptime {}.{:02} s", t / TICK_HZ as u64, t % TICK_HZ as u64);
+    println!();
+    cprintln!(0x0A, "Goodbye! Powering off...");
+    sleep(100); // wait 1 s so the messages can be read
+
+    // Ask the emulator's power-management chip to switch the machine off.
+    // (0x604 = newer QEMU, 0xB004 = older QEMU; value 0x2000 = "sleep state 5 = off")
+    outw(0x604, 0x2000);
+    outw(0xB004, 0x2000);
+
+    // Still alive? Then we are not inside QEMU (or it ignored us): stop the CPU for good.
+    println!();
+    cprintln!(0x0E, "It is now safe to turn off the computer.");
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    loop {
+        halt();
+    }
+}
+
 fn cmd_uptime() {
     let t = ticks();
     println!("up {}.{:02} s ({} ticks at {} Hz)", t / TICK_HZ as u64, t % TICK_HZ as u64, t, TICK_HZ);
 }
 
+/// Convert timer ticks into milliseconds (100 ticks per second = 10 ms per tick).
+fn ms(ticks: u64) -> u64 {
+    ticks * 1000 / TICK_HZ as u64
+}
+
+/// Peak stack use of thread `id` in bytes. A new thread gets a stack full of
+/// zeros (see spawn); the stack grows downwards, so the lowest non-zero byte
+/// shows how deep the thread has gone. (Slot 0 = the shell, which runs on the
+/// boot stack, so it has no entry here.)
+fn stack_peak(id: usize) -> usize {
+    let stack = &STACKS.get()[id].0;
+    match stack.iter().position(|&b| b != 0) {
+        Some(first) => STACK_SIZE - first,
+        None => 0,
+    }
+}
+
 fn cmd_threads() {
     let snapshot = without_interrupts(|| SCHED.get().threads); // copy the table
-    println!("ID  NAME      STATE        CPU TICKS");
+    println!("ID  NAME      STATE        CPU TIME    STACK MEMORY (peak / size)");
     for (i, t) in snapshot.iter().enumerate() {
         if t.state != State::Free {
-            println!("{:<3} {:<9} {:<12} {}", i, t.name, t.state.name(), t.ticks_used);
+            if i == 0 {
+                println!("{:<3} {:<9} {:<12} {:>5} ms   (boot stack)", i, t.name, t.state.name(), ms(t.ticks_used));
+            } else {
+                println!(
+                    "{:<3} {:<9} {:<12} {:>5} ms   {} B / {} B",
+                    i, t.name, t.state.name(), ms(t.ticks_used), stack_peak(i), STACK_SIZE
+                );
+            }
         }
     }
 }
@@ -1942,7 +2100,10 @@ fn cmd_preempt() {
     clear_console();
     reap_terminated();
     println!("3 CPU-hungry threads. None of them ever yields or sleeps.");
-    println!("Time slice = {} ticks ({} ms). Watch A, B, C take turns:", TIME_SLICE_TICKS, TIME_SLICE_TICKS * 1000 / TICK_HZ);
+    println!("A counts the prime numbers from 2 to {}", WORK_A);
+    println!("B adds up the squares 2*2 + 3*3 + ... up to {}", WORK_B);
+    println!("C finds the longest Collatz chain among 2..{}", WORK_C);
+    println!("Time slice = {} ticks ({} ms). One line = one turn on the CPU:", TIME_SLICE_TICKS, TIME_SLICE_TICKS * 1000 / TICK_HZ);
 
     let ok = spawn("A", hog_a).is_some() && spawn("B", hog_b).is_some() && spawn("C", hog_c).is_some();
     if !ok {
@@ -1951,7 +2112,7 @@ fn cmd_preempt() {
     }
 
     wait_for_threads();
-    println!("All threads finished. Final table (CPU TICKS = fair share):");
+    println!("All threads finished. Final table (CPU TIME = fair share, STACK = memory):");
     cmd_threads();
 }
 
@@ -2294,6 +2455,7 @@ fn run_command(line: &str) {
         "accesstest" => cmd_accesstest(),
         "synctest" => cmd_synctest(rest),
         "deadlock" => cmd_deadlock(rest),
+        "exit" | "shutdown" => cmd_exit(),
         "reboot" => {
             if is_root() {
                 reboot()
