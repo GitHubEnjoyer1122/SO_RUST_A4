@@ -1944,6 +1944,9 @@ fn cmd_help() {
         "  accesstest    automatic access-control test",
         "  exit          shut down and power off (root only), also: shutdown",
         "  reboot        restart (root only)",
+        "#Movie journal (notes while watching)",
+        "  movie [t] <w> <s> add a note: t = title, w = time, s = scene",
+        "  lmovie [t]        show notes of a title",
     ];
     clear_console();
     println!("Commands, in the order of the requirements:");
@@ -2329,6 +2332,111 @@ fn cmd_vfstest() {
     print_meminfo();
 }
 
+// --- jurnal film: movie / lmovie ---------------------------------------------
+
+const MOVIE_FILE: &str = "movie.txt";
+
+/// Waktu valid: angka dipisah ':' , contoh 11:20, 5:07, 01:45:30
+fn valid_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_digit() || !b[b.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut colons = 0;
+    for i in 0..b.len() {
+        if b[i] == b':' {
+            colons += 1;
+            if b[i - 1] == b':' {
+                return false; // "::" tidak boleh
+            }
+        } else if !b[i].is_ascii_digit() {
+            return false;
+        }
+    }
+    colons == 1 || colons == 2
+}
+
+/// movie [judul] <waktu> <adegan>  -> tambah satu baris catatan baru
+fn cmd_movie(rest: &str) {
+    // kata pertama berformat waktu? berarti tanpa judul -> pakai movie.txt
+    let (first, after) = match rest.split_once(' ') {
+        Some((f, a)) => (f, a.trim()),
+        None => (rest, ""),
+    };
+    let (file, args) = if valid_time(first) { (MOVIE_FILE, rest) } else { (first, after) };
+
+    let (time, scene) = match args.split_once(' ') {
+        Some((t, s)) => (t, s.trim()),
+        None => (args, ""),
+    };
+    if !valid_time(time) || scene.is_empty() {
+        println!("Usage: movie [title] <time> <scene>   e.g. movie inception 11:20 Adegan berantem");
+        return;
+    }
+
+    // susun satu baris: "<waktu> <adegan>\n"
+    let mut line = [0u8; 140];
+    let mut n = 0;
+    for &b in time.as_bytes().iter().chain(b" ").chain(scene.as_bytes()).chain(b"\n") {
+        if n < line.len() {
+            line[n] = b;
+            n += 1;
+        }
+    }
+
+    // baca isi berkas: sekaligus cek apakah berkasnya ada
+    let mut tmp = [0u8; vfs::FILE_MAX];
+    let needs_nl = match vfs::read(file, &mut tmp) {
+        Ok(len) if len > 0 => tmp[len - 1] != b'\n',
+        Ok(_) => false,
+        // movie.txt (tanpa judul) tetap dibuat otomatis
+        Err(vfs::Error::NotFound) if file == MOVIE_FILE => {
+            if let Err(e) = vfs::create(file) {
+                vfs_err(e);
+                return;
+            }
+            false
+        }
+        // berkas berjudul harus dibuat dulu dengan touch
+        Err(vfs::Error::NotFound) => {
+            cprintln!(0x0C, "Error: no note file '{}'. Create it first: touch {}", file, file);
+            return;
+        }
+        Err(e) => {
+            vfs_err(e);
+            return;
+        }
+    };
+    if needs_nl {
+        let _ = vfs::write(file, b"\n", true);
+    }
+
+    match vfs::write(file, &line[..n], true) {
+        Ok(total) => println!("Noted in '{}': {} {}  ({} bytes)", file, time, scene, total),
+        Err(e) => vfs_err(e),
+    }
+}
+
+/// lmovie [judul] -> tampilkan semua catatan
+fn cmd_lmovie(name: &str) {
+    let file = if name.is_empty() { MOVIE_FILE } else { name };
+    let mut buf = [0u8; vfs::FILE_MAX];
+    match vfs::read(file, &mut buf) {
+        Ok(0) | Err(vfs::Error::NotFound) => {
+            println!("(no notes in '{}' yet. Try: movie [title] 00:10 opening scene)", file);
+        }
+        Ok(n) => {
+            for &b in &buf[..n] {
+                print_raw(b);
+            }
+            if buf[n - 1] != b'\n' {
+                println!();
+            }
+        }
+        Err(e) => vfs_err(e),
+    }
+}
+
 // protection commands (requirement 8) 
 fn cmd_whoami() {
     println!("{}", USER.get().name());
@@ -2456,6 +2564,8 @@ fn run_command(line: &str) {
         "synctest" => cmd_synctest(rest),
         "deadlock" => cmd_deadlock(rest),
         "exit" | "shutdown" => cmd_exit(),
+        "movie" => cmd_movie(rest),
+        "lmovie" => cmd_lmovie(rest),
         "reboot" => {
             if is_root() {
                 reboot()
