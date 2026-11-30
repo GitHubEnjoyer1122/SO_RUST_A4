@@ -17,7 +17,7 @@ Kernel ini bisa dijalankan di QEMU dan menampilkan teks ke layar menggunakan VGA
 
 ```
 git clone https://github.com/GitHubEnjoyer1122/SO_RUST_A4.git
-cd os_mini
+cd SO_RUST_A4
 ```
 
 ### 2. Gunakan toolchain nightly
