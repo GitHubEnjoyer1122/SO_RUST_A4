@@ -2582,7 +2582,7 @@ fn shell() -> ! {
     println!("Welcome to Tetra. Type 'help' for the list of commands.");
     println!();
 
-    let mut buf = [0u8; 64]; // the line being typed
+    let mut buf = [0u8; 128]; // the line being typed
     let mut len = 0;
     prompt();
 
