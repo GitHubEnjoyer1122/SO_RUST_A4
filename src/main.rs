@@ -51,6 +51,14 @@ fn io_wait() {
     outb(0x80, 0);
 }
 
+/// Write a 16-bit value to an I/O port (outb writes 8 bits, this writes 16).
+fn outw(port: u16, value: u16) {
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value,
+             options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Stop the CPU until the next interrupt arrives (saves power, never spins).
 fn halt() {
     unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -600,7 +608,7 @@ fn reboot() -> ! {
 // thread that never gives it up = preemption.
 
 const TICK_HZ: u32 = 100; // timer ticks per second (1 tick = 10 ms)
-const TIME_SLICE_TICKS: u32 = 50; // a thread may run 50 ticks = 500 ms in a row (long, so a human can watch)
+const TIME_SLICE_TICKS: u32 = 100; // a thread may run 50 ticks = 500 ms in a row (long, so a human can watch)
 
 const VECTOR_TIMER: u64 = 32; // timer interrupt number (after remapping)
 const VECTOR_YIELD: u64 = 0x30; // our own "I give up the CPU" interrupt
@@ -813,6 +821,8 @@ struct Thread {
     sp: u64,         // saved stack pointer while the thread is NOT running
     wake_at: u64,    // used when state == Waiting (in timer ticks)
     ticks_used: u64, // how many timer ticks this thread has had the CPU
+    cpu_tsc: u64,    // CPU cycles this thread has used (precise, see rdtsc below)
+    tid: u32,        // thread id: never reused, goes up by one for every thread created
     entry: fn(),     // the function this thread runs
 }
 
@@ -824,6 +834,8 @@ const EMPTY_THREAD: Thread = Thread {
     sp: 0,
     wake_at: 0,
     ticks_used: 0,
+    cpu_tsc: 0,
+    tid: 0,
     entry: nothing,
 };
 
@@ -840,6 +852,7 @@ struct Scheduler {
     tick: u64,        // the clock: goes up by one on every timer interrupt
     slice_left: u32,  // ticks the running thread may still use
     verbose: bool,    // print every state change? (the demos turn this on)
+    run_since: u64,   // cycle counter when the running thread got the CPU
 }
 
 static SCHED: Global<Scheduler> = Global::new(Scheduler {
@@ -848,7 +861,41 @@ static SCHED: Global<Scheduler> = Global::new(Scheduler {
     tick: 0,
     slice_left: TIME_SLICE_TICKS,
     verbose: false,
+    run_since: 0,
 });
+
+// --- precise CPU time ----------------------------------------------------------
+// The timer only ticks every 10 ms, so counting ticks cannot see a thread that runs
+// for a few microseconds. The CPU also has a cycle counter (rdtsc). The scheduler
+// reads it at every switch and adds the difference to the thread that was running.
+// To turn cycles into milliseconds, _start() measures how many cycles pass in 100 ms.
+
+static TSC_PER_MS: Global<u64> = Global::new(1);
+static NEXT_TID: Global<u32> = Global::new(1);
+
+fn rdtsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Count the cycles in 100 ms (10 timer ticks) to learn the speed of the counter.
+fn calibrate_tsc() {
+    let t0 = ticks();
+    while ticks() == t0 {
+        halt(); // wait for a tick edge, so we start exactly on one
+    }
+    let start = ticks();
+    let c0 = rdtsc();
+    while ticks() < start + 10 {
+        halt();
+    }
+    let c1 = rdtsc();
+    *TSC_PER_MS.get() = ((c1 - c0) / 100).max(1);
+}
+
+/// Cycles -> hundredths of a millisecond (so 31 means 0.31 ms).
+fn cycles_to_centi_ms(cycles: u64) -> u64 {
+    (cycles as u128 * 100 / (*TSC_PER_MS.get()) as u128) as u64
+}
 
 /// Thread 0 is "the shell": the code that is already running when the kernel starts.
 fn sched_init() {
@@ -859,9 +906,12 @@ fn sched_init() {
         sp: 0,
         wake_at: 0,
         ticks_used: 0,
+        cpu_tsc: 0,
+        tid: 0,
         entry: nothing,
     };
     s.current = 0;
+    s.run_since = rdtsc();
 }
 
 /// Read the clock. `read_volatile` so the compiler re-reads it every time
@@ -875,6 +925,16 @@ fn ticks() -> u64 {
 fn set_state(id: usize, new: State) {
     let s = SCHED.get();
     let old = s.threads[id].state;
+    // CPU time is counted only while a thread is Running: write the segment down when
+    // it stops running, and start a new one when it starts. (A thread that sleeps still
+    // loops in yield_now() when nobody else is ready; that idle spinning is NOT its CPU time.)
+    let now_c = rdtsc();
+    if old == State::Running && new != State::Running {
+        s.threads[id].cpu_tsc += now_c - s.run_since;
+    }
+    if new == State::Running && old != State::Running {
+        s.run_since = now_c;
+    }
     s.threads[id].state = new;
     if s.verbose && id != 0 {
         let name = s.threads[id].name;
@@ -897,6 +957,63 @@ extern "C" fn thread_start() -> ! {
     exit_current()
 }
 
+// --- history of finished threads -----------------------------------------------
+// A thread slot is reused (and wiped) when a new thread is created. Just before that,
+// the finished run is added to this table, one row per thread NAME, so 'threads' can
+// show how many times a thread ran and the total CPU time of all its runs.
+
+const MAX_HISTORY: usize = 12;
+
+#[derive(Clone, Copy)]
+struct History {
+    name: &'static str,
+    runs: u32,         // how many times a thread with this name has finished
+    cpu_tsc: u64,      // CPU cycles of all those runs added together
+    peak_stack: usize, // deepest stack use seen in any of those runs
+    last_tid: u32,     // id of the most recent run
+}
+
+const EMPTY_HISTORY: History = History { name: "-", runs: 0, cpu_tsc: 0, peak_stack: 0, last_tid: 0 };
+
+struct HistoryTable {
+    rows: [History; MAX_HISTORY],
+    count: usize,
+}
+
+static HISTORY: Global<HistoryTable> = Global::new(HistoryTable { rows: [EMPTY_HISTORY; MAX_HISTORY], count: 0 });
+
+/// Move the finished thread in slot `id` into the history. Called right before
+/// its slot is wiped (reap_terminated / spawn), so no run disappears unseen.
+fn record_history(id: usize) {
+    without_interrupts(|| {
+        let t = SCHED.get().threads[id];
+        let peak = stack_peak(id);
+        let h = HISTORY.get();
+        let idx = match (0..h.count).find(|&i| h.rows[i].name == t.name) {
+            Some(i) => i,
+            None => {
+                if h.count == MAX_HISTORY {
+                    return; // history is full: forget this run (very unlikely)
+                }
+                h.rows[h.count] = History { name: t.name, runs: 0, cpu_tsc: 0, peak_stack: 0, last_tid: 0 };
+                h.count += 1;
+                h.count - 1
+            }
+        };
+        let row = &mut h.rows[idx];
+        row.runs += 1;
+        row.cpu_tsc += t.cpu_tsc;
+        row.peak_stack = row.peak_stack.max(peak);
+        row.last_tid = t.tid;
+    });
+}
+
+/// How many ticks of the CURRENT quantum the running thread has used so far.
+/// (slice_left counts down from TIME_SLICE_TICKS at the start of every turn.)
+fn turn_used_ticks() -> u64 {
+    without_interrupts(|| (TIME_SLICE_TICKS - SCHED.get().slice_left) as u64)
+}
+
 /// Create a thread: pick a free slot and build a fake "interrupted" state on its
 /// stack, so that the first time the scheduler switches to it, `iretq` jumps
 /// into `thread_start`. Then New -> Ready.
@@ -906,9 +1023,13 @@ fn spawn(name: &'static str, entry: fn()) -> Option<usize> {
             let s = SCHED.get();
             (1..MAX_THREADS).find(|&i| matches!(s.threads[i].state, State::Free | State::Terminated))?
         };
+        if SCHED.get().threads[id].state == State::Terminated {
+            record_history(id); // the old run is about to be overwritten
+        }
         let (cs, ss) = segment_selectors();
 
         let stack_top = STACKS.get()[id].0.as_ptr() as u64 + STACK_SIZE as u64;
+        STACKS.get()[id].0.fill(0); // clean stack, so stack_peak() measures only this thread
         let frame = stack_top - FRAME_BYTES;
         let words = frame as *mut u64;
         unsafe {
@@ -923,8 +1044,10 @@ fn spawn(name: &'static str, entry: fn()) -> Option<usize> {
             ((frame - 8) as *mut u64).write(0); // fake return address for thread_start
         }
 
+        let tid = *NEXT_TID.get();
+        *NEXT_TID.get() = tid + 1;
         SCHED.get().threads[id] =
-            Thread { name, state: State::New, sp: frame, wake_at: 0, ticks_used: 0, entry };
+            Thread { name, state: State::New, sp: frame, wake_at: 0, ticks_used: 0, cpu_tsc: 0, tid, entry };
         set_state(id, State::Ready); // logs "NEW -> READY" in verbose mode
         Some(id)
     })
@@ -969,7 +1092,6 @@ fn exit_current() -> ! {
 fn schedule_from_interrupt(saved_sp: u64, timer: bool) -> u64 {
     let cur = SCHED.get().current;
     SCHED.get().threads[cur].sp = saved_sp;
-
     if timer {
         SCHED.get().tick += 1;
         let now = SCHED.get().tick;
@@ -1065,33 +1187,124 @@ fn worker_squares() {
     println!("    [squares] 2^2 added -> sum = 5");
 }
 
-const HOG_ROUNDS: u32 = 4;
-const HOG_PRINT_EVERY: u64 = 25; // ticks (250 ms)
+
+/// How many timer ticks the RUNNING thread has used the CPU so far.
+/// (Its own CPU time, not the wall clock: the wall clock keeps running while
+/// the other threads have their turn.)
+/// CPU cycles the running thread has used so far (precise, see rdtsc above).
+fn my_cpu_cycles() -> u64 {
+    without_interrupts(|| {
+        let s = SCHED.get();
+        let t = s.threads[s.current];
+        t.cpu_tsc + if t.state == State::Running { rdtsc() - s.run_since } else { 0 }
+    })
+}
+
+fn my_cpu_ticks() -> u64 {
+    without_interrupts(|| {
+        let s = SCHED.get();
+        s.threads[s.current].ticks_used
+    })
+}
 
 /// A CPU-hungry thread. It NEVER calls yield_now() or sleep(). It only
-/// busy-loops and prints a line every few ticks. If the screen shows A, B and C
-/// taking turns anyway, it is the timer interrupt (not the threads) doing it.
-fn hog(label: &'static str, color: u8) {
-    let mut last = ticks();
-    let mut round = 0;
-    while round < HOG_ROUNDS {
-        let now = ticks();
-        if now >= last + HOG_PRINT_EVERY {
-            last = now;
-            round += 1;
-            cprintln!(color, "  [t={:>4}] thread {} is running   (round {}/{})", now, label, round, HOG_ROUNDS);
+/// busy-loops, and prints ONE line each time it gets the CPU (= one turn).
+/// A turn lasts one time slice, so turn N starts when the thread has used
+/// (N-1) x TIME_SLICE_TICKS of CPU. If the screen shows A, B and C taking
+/// turns anyway, it is the timer interrupt (not the threads) doing it.
+fn is_prime(n: u64) -> bool {
+    if n < 2 {
+        return false;
+    }
+    let mut d = 2;
+    while d * d <= n {
+        if n % d == 0 {
+            return false;
         }
+        d += 1;
+    }
+    true
+}
+
+/// How many steps the Collatz sequence of `n` needs to reach 1
+/// (n even -> n/2, n odd -> 3n+1).
+fn collatz_steps(mut n: u64) -> u64 {
+    let mut steps = 0;
+    while n != 1 {
+        n = if n % 2 == 0 { n / 2 } else { 3 * n + 1 };
+        steps += 1;
+    }
+    steps
+}
+
+// How much work each thread must do. The work is FIXED, so the CPU time each
+// thread needs is DIFFERENT: it depends on how heavy its work is.
+const WORK_A: u64 = 600_000; // test the numbers 2..600000 for primes
+const WORK_B: u64 = 10_000_000; // add up the squares of 2..10000000
+const WORK_C: u64 = 300_000; // Collatz chain of every number 2..300000
+
+/// A CPU-hungry thread with a simple purpose. It NEVER calls yield_now() or
+/// sleep(): it keeps working until its job is done, and only the timer
+/// interrupt moves it off the CPU. It prints ONE line each time it gets the CPU.
+/// kind 0 = count primes, 1 = add up squares, 2 = find the longest Collatz chain.
+fn hog(label: &'static str, color: u8, kind: u8, limit: u64) {
+    let mut turn: u32 = 0;
+    let mut last_tick: u64 = 0;
+    let mut last_left: u32 = 0;
+    let mut turn_start_c: u64 = 0; // cycle count when this turn began
+    let mut n: u64 = 1; // the number being looked at
+    let mut result: u128 = 0; // u128 = a very big number, the sum of squares cannot overflow
+    while n < limit {
+        let now = ticks();
+        if now != last_tick {
+            // once per tick, look at the scheduler's countdown of my quantum
+            last_tick = now;
+            let left = without_interrupts(|| SCHED.get().slice_left);
+            // the countdown goes DOWN every tick; if it went UP, the scheduler
+            // has started a fresh quantum for me = a new turn (even if no other
+            // thread was waiting, so there was nobody to switch to)
+            if turn == 0 || left > last_left {
+                turn += 1;
+                turn_start_c = my_cpu_cycles();
+                cprintln!(color, "  [{:>5} ms] thread {} is running   (turn {}, CPU used {} ms)", ms(now), label, turn, ms(my_cpu_ticks()));
+            }
+            last_left = left;
+        }
+        // the real work: look at one more number
+        n += 1;
+        match kind {
+            0 => {
+                if is_prime(n) {
+                    result += 1;
+                }
+            }
+            1 => result += (n as u128) * (n as u128),
+            _ => result = result.max(collatz_steps(n) as u128),
+        }
+    }
+    let what = match kind {
+        0 => "primes found",
+        1 => "sum of squares",
+        _ => "longest Collatz chain",
+    };
+    // it finished its job: say, on the same line, how much of its last quantum it needed
+    let quantum = ms(TIME_SLICE_TICKS as u64);
+    if turn_used_ticks() >= TIME_SLICE_TICKS as u64 {
+        cprintln!(color, "  thread {}: {} = {} (used all {} ms)", label, what, result, quantum);
+    } else {
+        let c = cycles_to_centi_ms(my_cpu_cycles() - turn_start_c);
+        cprintln!(color, "  thread {}: {} = {} (done in {}.{:02} of {} ms)", label, what, result, c / 100, c % 100, quantum);
     }
 }
 
 fn hog_a() {
-    hog("A", 0x0B);
+    hog("A", 0x0B, 0, WORK_A); // counts primes
 }
 fn hog_b() {
-    hog("B", 0x0E);
+    hog("B", 0x0E, 1, WORK_B); // adds up squares
 }
 fn hog_c() {
-    hog("C", 0x0A);
+    hog("C", 0x0A, 2, WORK_C); // longest Collatz chain
 }
 
 fn any_other_thread_alive() -> bool {
@@ -1378,7 +1591,6 @@ fn cmd_deadlock(arg: &str) {
     }
     sleep(70);
     cprintln!(0x0E, "   Snapshot: A held by {}, B held by {}", owner_text(&LOCK_A), owner_text(&LOCK_B));
-    cmd_threads();
     wait_for_threads();
     let deadlock_seen = without_interrupts(|| *STUCK_COUNT.get()) >= 2;
     if deadlock_seen {
@@ -1463,6 +1675,31 @@ mod allocator {
 
     fn round_up(n: usize) -> usize {
         (n + ALIGN - 1) / ALIGN * ALIGN
+    }
+
+    /// The size of the block that alloc(n) really reserves (n rounded up to 16).
+    pub fn block_size(n: usize) -> usize {
+        round_up(n)
+    }
+
+    /// The `n`-th used block in the table (0 = first): its address and size.
+    /// Used by 'meminfo' to list who holds what.
+    pub fn nth_used_block(n: usize) -> Option<(usize, usize)> {
+        without_interrupts(|| {
+            let a = ALLOCATOR.get();
+            let base = HEAP.get().0.as_ptr() as usize;
+            let mut seen = 0;
+            for i in 0..a.count {
+                let b = a.blocks[i];
+                if b.used {
+                    if seen == n {
+                        return Some((base + b.offset, b.size));
+                    }
+                    seen += 1;
+                }
+            }
+            None
+        })
     }
 
     impl Allocator {
@@ -1796,6 +2033,22 @@ mod vfs {
         })
     }
 
+    /// Which file keeps its content at heap address `addr`? (for 'meminfo')
+    /// Copies the name into `name_out` and returns (name length, content length).
+    pub fn file_at(addr: usize, name_out: &mut [u8; NAME_MAX]) -> Option<(usize, usize)> {
+        without_interrupts(|| {
+            let files = FILES.get();
+            for i in 0..MAX_FILES {
+                let f = files[i];
+                if f.used && !f.data.is_null() && f.data as usize == addr {
+                    name_out[..f.name_len].copy_from_slice(&f.name[..f.name_len]);
+                    return Some((f.name_len, f.len));
+                }
+            }
+            None
+        })
+    }
+
     // 8
     pub fn entry(i: usize, name_out: &mut [u8; NAME_MAX]) -> Option<(usize, usize, bool)> {
         without_interrupts(|| -> Option<(usize, usize, bool)> {
@@ -1843,7 +2096,7 @@ fn cmd_help() {
         "  deadlock          deadlock, then the fix (lock order)",
         "  deadlock broken   same, but the fix is skipped: must say FAIL",
         "#[6] Memory allocator",
-        "  meminfo       show heap usage (used / free / blocks)",
+        "  meminfo       heap usage + the id and owner of every block",
         "  alloc <n>     allocate n bytes from the heap",
         "  free <id>     free a block made with alloc",
         "  memtest       automatic allocator test incl. out of memory",
@@ -1860,7 +2113,11 @@ fn cmd_help() {
         "  su <u> [pw]   switch user: su guest / su root tetra",
         "  chmod <f> <m> ro|rw, root only (read-only files)",
         "  accesstest    automatic access-control test",
-        "  reboot        restart (root only)",
+        "  exit          shut down and power off (any user), also: shutdown",
+        "  reboot        restart (any user)",
+        "#Movie journal (notes while watching)",
+        "  movie [t] <w> <s> add a note: t = title, w = time, s = scene",
+        "  lmovie [t]        show notes of a title",
     ];
     clear_console();
     println!("Commands, in the order of the requirements:");
@@ -1887,18 +2144,185 @@ fn cmd_about() {
     println!("Features: VGA console, keyboard, CLI, threads, preemptive scheduler");
 }
 
+/// Shut the computer down, like "shutdown" on a real OS.
+fn cmd_exit() {
+    cprintln!(0x0E, "Shutting down Tetra...");
+
+    // 1. stop every thread except the shell (the one running this command)
+    let mut stopped = 0;
+    without_interrupts(|| {
+        for i in 1..MAX_THREADS {
+            if matches!(state_of(i), State::New | State::Ready | State::Running | State::Waiting) {
+                set_state(i, State::Terminated);
+                stopped += 1;
+            }
+        }
+    });
+    println!("  [1/3] stopped {} running thread(s)", stopped);
+
+    // 2. the RAM disk only lives in RAM, so everything in it is lost at power off
+    let mut files = 0;
+    for i in 0..vfs::MAX_FILES {
+        let mut name = [0u8; vfs::NAME_MAX];
+        if vfs::entry(i, &mut name).is_some() {
+            files += 1;
+        }
+    }
+    println!("  [2/3] RAM disk: {} file(s) will be erased (RAM is wiped at power off)", files);
+
+    // 3. say how long we were running
+    let t = ticks();
+    println!("  [3/3] total uptime {}.{:02} s", t / TICK_HZ as u64, t % TICK_HZ as u64);
+    println!();
+    cprintln!(0x0A, "Goodbye! Powering off...");
+    sleep(100); // wait 1 s so the messages can be read
+
+    // Ask the emulator's power-management chip to switch the machine off.
+    // (0x604 = newer QEMU, 0xB004 = older QEMU; value 0x2000 = "sleep state 5 = off")
+    outw(0x604, 0x2000);
+    outw(0xB004, 0x2000);
+
+    // Still alive? Then we are not inside QEMU (or it ignored us): stop the CPU for good.
+    println!();
+    cprintln!(0x0E, "It is now safe to turn off the computer.");
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    loop {
+        halt();
+    }
+}
+
 fn cmd_uptime() {
     let t = ticks();
     println!("up {}.{:02} s ({} ticks at {} Hz)", t / TICK_HZ as u64, t % TICK_HZ as u64, t, TICK_HZ);
 }
 
+/// Convert timer ticks into milliseconds (100 ticks per second = 10 ms per tick).
+fn ms(ticks: u64) -> u64 {
+    ticks * 1000 / TICK_HZ as u64
+}
+
+// --- the shell's stack (thread 0) --------------------------------------------
+// The shell does not run on one of our 32 KB stacks: it keeps using the stack
+// the bootloader gave to the kernel. The bootloader (crate 0.9) makes that stack
+// 512 pages of 4 KB = 2 MB by default (kernel-stack-size in Cargo.toml changes it).
+// We cannot scan 2 MB, so _start() zeroes a 64 KB window just below the stack
+// pointer it starts with, and the peak is measured in that window like for the
+// other threads.
+const BOOT_STACK_SIZE: usize = 512 * 4096;
+const BOOT_WINDOW: usize = 64 * 1024;
+static BOOT_SP_TOP: Global<usize> = Global::new(0);
+
+/// Called once at the very start of _start(), with the stack pointer at that moment.
+fn boot_stack_init(sp: usize) {
+    *BOOT_SP_TOP.get() = sp;
+    // keep the 1 KB just below sp untouched: the code running this has its own frame there
+    let lo = sp - BOOT_WINDOW;
+    unsafe { core::ptr::write_bytes(lo as *mut u8, 0, BOOT_WINDOW - 1024) };
+}
+
+/// Peak depth of the shell's stack in bytes (measured inside the 64 KB window).
+fn boot_stack_peak() -> usize {
+    let top = *BOOT_SP_TOP.get();
+    if top == 0 {
+        return 0;
+    }
+    let lo = top - BOOT_WINDOW;
+    let window = unsafe { core::slice::from_raw_parts(lo as *const u8, BOOT_WINDOW) };
+    match window.iter().position(|&b| b != 0) {
+        Some(first) => BOOT_WINDOW - first,
+        None => 0,
+    }
+}
+
+/// Peak stack use of thread `id` in bytes. A new thread gets a stack full of
+/// zeros (see spawn); the stack grows downwards, so the lowest non-zero byte
+/// shows how deep the thread has gone. (Slot 0 = the shell, which runs on the
+/// boot stack, so it has no entry here.)
+fn stack_peak(id: usize) -> usize {
+    if id == 0 {
+        return boot_stack_peak();
+    }
+    let stack = &STACKS.get()[id].0;
+    match stack.iter().position(|&b| b != 0) {
+        Some(first) => STACK_SIZE - first,
+        None => 0,
+    }
+}
+
+/// Heap bytes (rounded to whole blocks) that thread `id` holds through the
+/// 'alloc' command. Files in the RAM disk are not counted here: they belong
+/// to the file system, not to a thread (they show up in 'meminfo').
+fn heap_held_by(id: usize) -> usize {
+    let slots = ALLOCS.get();
+    slots.iter().filter(|s| s.0 != 0 && s.2 == id).map(|s| allocator::block_size(s.1)).sum()
+}
+
+/// 'threads': every thread since boot (the last 12 finished ones + the live ones).
 fn cmd_threads() {
-    let snapshot = without_interrupts(|| SCHED.get().threads); // copy the table
-    println!("ID  NAME      STATE        CPU TICKS");
-    for (i, t) in snapshot.iter().enumerate() {
-        if t.state != State::Free {
-            println!("{:<3} {:<9} {:<12} {}", i, t.name, t.state.name(), t.ticks_used);
+    threads_table(0);
+}
+
+/// Same table, but only the shell and the threads created from id `first` on.
+/// 'demo' and 'preempt' use it to show just their own threads.
+fn cmd_threads_since(first: u32) {
+    threads_table(first);
+}
+
+fn threads_table(from_tid: u32) {
+    // copy everything we need in one go, so the numbers belong together
+    let (threads, cur, run_since, now_c, hist) = without_interrupts(|| {
+        let s = SCHED.get();
+        let h = HISTORY.get();
+        (s.threads, s.current, s.run_since, rdtsc(), HistoryTable { rows: h.rows, count: h.count })
+    });
+    let mut consumed = [false; MAX_HISTORY];
+
+    // one row per thread NAME: (id, name, state, runs, cycles, peak stack, stack size, heap)
+    let mut rows: [(u32, &str, &str, u32, u64, usize, usize, usize); MAX_HISTORY + MAX_THREADS] =
+        [(0, "-", "", 0, 0, 0, 0, 0); MAX_HISTORY + MAX_THREADS];
+    let mut n = 0;
+    for (i, t) in threads.iter().enumerate() {
+        if t.state == State::Free {
+            continue;
         }
+        // the running thread has used the CPU since the last switch too
+        let mut cycles = t.cpu_tsc + if i == cur && t.state == State::Running { now_c - run_since } else { 0 };
+        let (mut runs, mut peak) = (1u32, stack_peak(i));
+        // earlier runs of the same name are added to this row
+        if let Some(k) = (0..hist.count).find(|&k| !consumed[k] && hist.rows[k].name == t.name) {
+            consumed[k] = true;
+            runs += hist.rows[k].runs;
+            cycles += hist.rows[k].cpu_tsc;
+            peak = peak.max(hist.rows[k].peak_stack);
+        }
+        let size = if i == 0 { BOOT_STACK_SIZE } else { STACK_SIZE };
+        rows[n] = (t.tid, t.name, t.state.name(), runs, cycles, peak, size, heap_held_by(i));
+        n += 1;
+    }
+    // names whose slot was reused: shown with the id of their latest run
+    for k in 0..hist.count {
+        if !consumed[k] {
+            let r = hist.rows[k];
+            rows[n] = (r.last_tid, r.name, "TERMINATED", r.runs, r.cpu_tsc, r.peak_stack, STACK_SIZE, 0);
+            n += 1;
+        }
+    }
+    // oldest id first (insertion sort)
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 && rows[j - 1].0 > rows[j].0 {
+            rows.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+
+    println!("ID  NAME      STATE        RUNS     CPU TIME   STACK peak / size       HEAP");
+    for r in rows[..n].iter().filter(|r| r.0 == 0 || r.0 >= from_tid) {
+        let c = cycles_to_centi_ms(r.4);
+        println!(
+            "{:<3} {:<9} {:<12} {:>4} {:>6}.{:02} ms   {:>6} B / {:>7} B   {:>5} B",
+            r.0, r.1, r.2, r.3, c / 100, c % 100, r.5, r.6, r.7
+        );
     }
 }
 
@@ -1907,6 +2331,7 @@ fn reap_terminated() {
     without_interrupts(|| {
         for i in 1..MAX_THREADS {
             if SCHED.get().threads[i].state == State::Terminated {
+                record_history(i);
                 SCHED.get().threads[i] = EMPTY_THREAD;
             }
         }
@@ -1925,6 +2350,7 @@ fn cmd_demo() {
     reap_terminated();
     println!("Creating 2 kernel threads (counter, squares)...");
     SCHED.get().verbose = true;
+    let first = *NEXT_TID.get(); // the table at the end shows only the threads made from here on
 
     if spawn("counter", worker_counter).is_none() || spawn("squares", worker_squares).is_none() {
         println!("No free thread slot!");
@@ -1935,15 +2361,20 @@ fn cmd_demo() {
     wait_for_threads();
     SCHED.get().verbose = false;
     println!("All demo threads finished. Final table:");
-    cmd_threads();
+    cmd_threads_since(first);
 }
 
 fn cmd_preempt() {
     clear_console();
     reap_terminated();
     println!("3 CPU-hungry threads. None of them ever yields or sleeps.");
-    println!("Time slice = {} ticks ({} ms). Watch A, B, C take turns:", TIME_SLICE_TICKS, TIME_SLICE_TICKS * 1000 / TICK_HZ);
+    println!("A counts the prime numbers from 2 to {}", WORK_A);
+    println!("B adds up the squares 2*2 + 3*3 + ... up to {}", WORK_B);
+    println!("C finds the longest Collatz chain among 2..{}", WORK_C);
+    println!("Time slice = {} ticks ({} ms). One line = one turn on the CPU:", TIME_SLICE_TICKS, TIME_SLICE_TICKS * 1000 / TICK_HZ);
+    println!("A result line ends with (done in X of {} ms): X = CPU time of its last turn.", TIME_SLICE_TICKS * 1000 / TICK_HZ);
 
+    let first = *NEXT_TID.get();
     let ok = spawn("A", hog_a).is_some() && spawn("B", hog_b).is_some() && spawn("C", hog_c).is_some();
     if !ok {
         println!("No free thread slot!");
@@ -1951,20 +2382,61 @@ fn cmd_preempt() {
     }
 
     wait_for_threads();
-    println!("All threads finished. Final table (CPU TICKS = fair share):");
-    cmd_threads();
+    println!("All threads finished. Final table (CPU TIME = fair share, STACK = memory):");
+    cmd_threads_since(first);
 }
 
 // --- memory commands (requirement 6) ----------------------------------------
 
 const MAX_ALLOCS: usize = 16;
-// (address, size) of every block the user allocated with 'alloc'. address 0 = empty slot.
-static ALLOCS: Global<[(usize, usize); MAX_ALLOCS]> = Global::new([(0, 0); MAX_ALLOCS]);
+// (address, size, owner thread) of every block the user allocated with 'alloc'.
+// address 0 = empty slot. The slot number is the id that 'free <id>' expects.
+static ALLOCS: Global<[(usize, usize, usize); MAX_ALLOCS]> = Global::new([(0, 0, 0); MAX_ALLOCS]);
 
 fn print_meminfo() {
     let s = allocator::stats();
     println!("  Heap {} B | used {} B | free {} B", s.total, s.used, s.free);
     println!("  Blocks {} | largest free {} B | refused (OOM) {}", s.blocks, s.largest_free, s.failed);
+}
+
+/// 'meminfo': the summary plus a list of every used block, so the ids that
+/// 'free' needs are visible (no more guessing).
+fn cmd_meminfo() {
+    let s = allocator::stats();
+    println!("Heap memory");
+    println!("  Total          {:>7} B", s.total);
+    println!("  Used           {:>7} B", s.used);
+    println!("  Free           {:>7} B", s.free);
+    println!("  Largest free   {:>7} B", s.largest_free);
+    println!("  Blocks         {:>7}", s.blocks);
+    println!("  Refused (OOM)  {:>7}", s.failed);
+    println!();
+    println!("Blocks in use");
+    println!("  ID   BLOCK REQUESTED     HELD BY");
+    let slots = ALLOCS.get();
+    let mut n = 0;
+    let mut any = false;
+    while let Some((addr, block)) = allocator::nth_used_block(n) {
+        n += 1;
+        any = true;
+        if let Some(id) = (0..MAX_ALLOCS).find(|&i| slots[i].0 == addr) {
+            let (_, req, owner) = slots[id];
+            let name = without_interrupts(|| SCHED.get().threads[owner].name);
+            println!("  {:<4} {:>5} B   {:>5} B   {}, alloc command", id, block, req, name);
+        } else {
+            let mut fname = [0u8; vfs::NAME_MAX];
+            match vfs::file_at(addr, &mut fname) {
+                Some((nl, len)) => {
+                    let s = core::str::from_utf8(&fname[..nl]).unwrap_or("?");
+                    println!("  -    {:>5} B   {:>5} B   file {}", block, len, s);
+                }
+                None => println!("  -    {:>5} B       - B   kernel", block),
+            }
+        }
+    }
+    if !any {
+        println!("  (no block in use)");
+    }
 }
 
 fn cmd_alloc(arg: &str) {
@@ -1986,8 +2458,9 @@ fn cmd_alloc(arg: &str) {
     match allocator::alloc(size) {
         Some(ptr) => {
             unsafe { core::ptr::write_bytes(ptr, 0xAA, size) }; // prove the memory is usable
-            slots[slot] = (ptr as usize, size);
-            println!("Allocated id={} ({} bytes)", slot, size);
+            let owner = without_interrupts(|| SCHED.get().current);
+            slots[slot] = (ptr as usize, size, owner);
+            println!("Allocated id={} ({} bytes). 'meminfo' lists every id.", slot, size);
         }
         None => cprintln!(0x0C, "Out of memory: cannot allocate {} bytes. Kernel still fine.", size),
     }
@@ -2003,13 +2476,13 @@ fn cmd_free(arg: &str) {
         }
     };
     let slots = ALLOCS.get();
-    let (addr, size) = slots[id];
+    let (addr, size, _owner) = slots[id];
     if addr == 0 {
         println!("Slot {} is empty.", id);
         return;
     }
     if allocator::free(addr as *mut u8) {
-        slots[id] = (0, 0);
+        slots[id] = (0, 0, 0);
         println!("Freed id={} ({} bytes)", id, size);
     } else {
         println!("Free failed.");
@@ -2168,6 +2641,111 @@ fn cmd_vfstest() {
     print_meminfo();
 }
 
+// --- jurnal film: movie / lmovie ---------------------------------------------
+
+const MOVIE_FILE: &str = "movie.txt";
+
+/// Waktu valid: angka dipisah ':' , contoh 11:20, 5:07, 01:45:30
+fn valid_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_digit() || !b[b.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut colons = 0;
+    for i in 0..b.len() {
+        if b[i] == b':' {
+            colons += 1;
+            if b[i - 1] == b':' {
+                return false; // "::" tidak boleh
+            }
+        } else if !b[i].is_ascii_digit() {
+            return false;
+        }
+    }
+    colons == 1 || colons == 2
+}
+
+/// movie [judul] <waktu> <adegan>  -> tambah satu baris catatan baru
+fn cmd_movie(rest: &str) {
+    // kata pertama berformat waktu? berarti tanpa judul -> pakai movie.txt
+    let (first, after) = match rest.split_once(' ') {
+        Some((f, a)) => (f, a.trim()),
+        None => (rest, ""),
+    };
+    let (file, args) = if valid_time(first) { (MOVIE_FILE, rest) } else { (first, after) };
+
+    let (time, scene) = match args.split_once(' ') {
+        Some((t, s)) => (t, s.trim()),
+        None => (args, ""),
+    };
+    if !valid_time(time) || scene.is_empty() {
+        println!("Usage: movie [title] <time> <scene>   e.g. movie inception 11:20 Adegan berantem");
+        return;
+    }
+
+    // susun satu baris: "<waktu> <adegan>\n"
+    let mut line = [0u8; 140];
+    let mut n = 0;
+    for &b in time.as_bytes().iter().chain(b" ").chain(scene.as_bytes()).chain(b"\n") {
+        if n < line.len() {
+            line[n] = b;
+            n += 1;
+        }
+    }
+
+    // baca isi berkas: sekaligus cek apakah berkasnya ada
+    let mut tmp = [0u8; vfs::FILE_MAX];
+    let needs_nl = match vfs::read(file, &mut tmp) {
+        Ok(len) if len > 0 => tmp[len - 1] != b'\n',
+        Ok(_) => false,
+        // movie.txt (tanpa judul) tetap dibuat otomatis
+        Err(vfs::Error::NotFound) if file == MOVIE_FILE => {
+            if let Err(e) = vfs::create(file) {
+                vfs_err(e);
+                return;
+            }
+            false
+        }
+        // berkas berjudul harus dibuat dulu dengan touch
+        Err(vfs::Error::NotFound) => {
+            cprintln!(0x0C, "Error: no note file '{}'. Create it first: touch {}", file, file);
+            return;
+        }
+        Err(e) => {
+            vfs_err(e);
+            return;
+        }
+    };
+    if needs_nl {
+        let _ = vfs::write(file, b"\n", true);
+    }
+
+    match vfs::write(file, &line[..n], true) {
+        Ok(total) => println!("Noted in '{}': {} {}  ({} bytes)", file, time, scene, total),
+        Err(e) => vfs_err(e),
+    }
+}
+
+/// lmovie [judul] -> tampilkan semua catatan
+fn cmd_lmovie(name: &str) {
+    let file = if name.is_empty() { MOVIE_FILE } else { name };
+    let mut buf = [0u8; vfs::FILE_MAX];
+    match vfs::read(file, &mut buf) {
+        Ok(0) | Err(vfs::Error::NotFound) => {
+            println!("(no notes in '{}' yet. Try: movie [title] 00:10 opening scene)", file);
+        }
+        Ok(n) => {
+            for &b in &buf[..n] {
+                print_raw(b);
+            }
+            if buf[n - 1] != b'\n' {
+                println!();
+            }
+        }
+        Err(e) => vfs_err(e),
+    }
+}
+
 // protection commands (requirement 8) 
 fn cmd_whoami() {
     println!("{}", USER.get().name());
@@ -2277,7 +2855,7 @@ fn run_command(line: &str) {
         "threads" => cmd_threads(),
         "demo" => cmd_demo(),
         "preempt" => cmd_preempt(),
-        "meminfo" => print_meminfo(),
+        "meminfo" => cmd_meminfo(),
         "alloc" => cmd_alloc(rest),
         "free" => cmd_free(rest),
         "memtest" => cmd_memtest(),
@@ -2294,13 +2872,10 @@ fn run_command(line: &str) {
         "accesstest" => cmd_accesstest(),
         "synctest" => cmd_synctest(rest),
         "deadlock" => cmd_deadlock(rest),
-        "reboot" => {
-            if is_root() {
-                reboot()
-            } else {
-                cprintln!(0x0C, "Error: permission denied (reboot needs root)");
-            }
-        }
+        "exit" | "shutdown" => cmd_exit(),
+        "movie" => cmd_movie(rest),
+        "lmovie" => cmd_lmovie(rest),
+        "reboot" => reboot(),
         _ => cprintln!(0x0C, "Unknown command: '{}'. Type 'help'.", cmd),
     }
 }
@@ -2310,7 +2885,7 @@ fn shell() -> ! {
     println!("Welcome to Tetra. Type 'help' for the list of commands.");
     println!();
 
-    let mut buf = [0u8; 64]; // the line being typed
+    let mut buf = [0u8; 128]; // the line being typed
     let mut len = 0;
     prompt();
 
@@ -2345,11 +2920,15 @@ fn shell() -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    let sp: usize;
+    unsafe { asm!("mov {}, rsp", out(reg) sp, options(nomem, nostack)) };
+    boot_stack_init(sp);
     sched_init();
     idt_init(); // tell the CPU where the interrupt handlers are
     pic_init(); // move the hardware interrupt numbers
     pit_init(TICK_HZ); // start the timer
     enable_interrupts(); // from now on the timer can switch threads
+    calibrate_tsc(); // 0.1 s: learn how many CPU cycles make one millisecond
     boot_screen();
     shell()
 }
