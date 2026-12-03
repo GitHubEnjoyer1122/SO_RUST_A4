@@ -59,6 +59,14 @@ fn outw(port: u16, value: u16) {
     }
 }
 
+/// Write a 16-bit value to an I/O port (outb writes 8 bits, this writes 16).
+fn outw(port: u16, value: u16) {
+    unsafe {
+        asm!("out dx, ax", in("dx") port, in("ax") value,
+             options(nomem, nostack, preserves_flags));
+    }
+}
+
 /// Stop the CPU until the next interrupt arrives (saves power, never spins).
 fn halt() {
     unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -1030,6 +1038,7 @@ fn spawn(name: &'static str, entry: fn()) -> Option<usize> {
 
         let stack_top = STACKS.get()[id].0.as_ptr() as u64 + STACK_SIZE as u64;
         STACKS.get()[id].0.fill(0); // clean stack, so stack_peak() measures only this thread
+        STACKS.get()[id].0.fill(0); // clean stack, so stack_peak() measures only this thread
         let frame = stack_top - FRAME_BYTES;
         let words = frame as *mut u64;
         unsafe {
@@ -1299,11 +1308,14 @@ fn hog(label: &'static str, color: u8, kind: u8, limit: u64) {
 
 fn hog_a() {
     hog("A", 0x0B, 0, WORK_A); // counts primes
+    hog("A", 0x0B, 0, WORK_A); // counts primes
 }
 fn hog_b() {
     hog("B", 0x0E, 1, WORK_B); // adds up squares
+    hog("B", 0x0E, 1, WORK_B); // adds up squares
 }
 fn hog_c() {
+    hog("C", 0x0A, 2, WORK_C); // longest Collatz chain
     hog("C", 0x0A, 2, WORK_C); // longest Collatz chain
 }
 
@@ -2324,6 +2336,15 @@ fn threads_table(from_tid: u32) {
             r.0, r.1, r.2, r.3, c / 100, c % 100, r.5, r.6, r.7
         );
     }
+
+    println!("ID  NAME      STATE        RUNS     CPU TIME   STACK peak / size       HEAP");
+    for r in rows[..n].iter().filter(|r| r.0 == 0 || r.0 >= from_tid) {
+        let c = cycles_to_centi_ms(r.4);
+        println!(
+            "{:<3} {:<9} {:<12} {:>4} {:>6}.{:02} ms   {:>6} B / {:>7} B   {:>5} B",
+            r.0, r.1, r.2, r.3, c / 100, c % 100, r.5, r.6, r.7
+        );
+    }
 }
 
 /// Forget threads that already finished, so old demo threads don't stay in the table.
@@ -2746,6 +2767,111 @@ fn cmd_lmovie(name: &str) {
     }
 }
 
+// --- jurnal film: movie / lmovie ---------------------------------------------
+
+const MOVIE_FILE: &str = "movie.txt";
+
+/// Waktu valid: angka dipisah ':' , contoh 11:20, 5:07, 01:45:30
+fn valid_time(t: &str) -> bool {
+    let b = t.as_bytes();
+    if b.len() < 3 || !b[0].is_ascii_digit() || !b[b.len() - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut colons = 0;
+    for i in 0..b.len() {
+        if b[i] == b':' {
+            colons += 1;
+            if b[i - 1] == b':' {
+                return false; // "::" tidak boleh
+            }
+        } else if !b[i].is_ascii_digit() {
+            return false;
+        }
+    }
+    colons == 1 || colons == 2
+}
+
+/// movie [judul] <waktu> <adegan>  -> tambah satu baris catatan baru
+fn cmd_movie(rest: &str) {
+    // kata pertama berformat waktu? berarti tanpa judul -> pakai movie.txt
+    let (first, after) = match rest.split_once(' ') {
+        Some((f, a)) => (f, a.trim()),
+        None => (rest, ""),
+    };
+    let (file, args) = if valid_time(first) { (MOVIE_FILE, rest) } else { (first, after) };
+
+    let (time, scene) = match args.split_once(' ') {
+        Some((t, s)) => (t, s.trim()),
+        None => (args, ""),
+    };
+    if !valid_time(time) || scene.is_empty() {
+        println!("Usage: movie [title] <time> <scene>   e.g. movie inception 11:20 Adegan berantem");
+        return;
+    }
+
+    // susun satu baris: "<waktu> <adegan>\n"
+    let mut line = [0u8; 140];
+    let mut n = 0;
+    for &b in time.as_bytes().iter().chain(b" ").chain(scene.as_bytes()).chain(b"\n") {
+        if n < line.len() {
+            line[n] = b;
+            n += 1;
+        }
+    }
+
+    // baca isi berkas: sekaligus cek apakah berkasnya ada
+    let mut tmp = [0u8; vfs::FILE_MAX];
+    let needs_nl = match vfs::read(file, &mut tmp) {
+        Ok(len) if len > 0 => tmp[len - 1] != b'\n',
+        Ok(_) => false,
+        // movie.txt (tanpa judul) tetap dibuat otomatis
+        Err(vfs::Error::NotFound) if file == MOVIE_FILE => {
+            if let Err(e) = vfs::create(file) {
+                vfs_err(e);
+                return;
+            }
+            false
+        }
+        // berkas berjudul harus dibuat dulu dengan touch
+        Err(vfs::Error::NotFound) => {
+            cprintln!(0x0C, "Error: no note file '{}'. Create it first: touch {}", file, file);
+            return;
+        }
+        Err(e) => {
+            vfs_err(e);
+            return;
+        }
+    };
+    if needs_nl {
+        let _ = vfs::write(file, b"\n", true);
+    }
+
+    match vfs::write(file, &line[..n], true) {
+        Ok(total) => println!("Noted in '{}': {} {}  ({} bytes)", file, time, scene, total),
+        Err(e) => vfs_err(e),
+    }
+}
+
+/// lmovie [judul] -> tampilkan semua catatan
+fn cmd_lmovie(name: &str) {
+    let file = if name.is_empty() { MOVIE_FILE } else { name };
+    let mut buf = [0u8; vfs::FILE_MAX];
+    match vfs::read(file, &mut buf) {
+        Ok(0) | Err(vfs::Error::NotFound) => {
+            println!("(no notes in '{}' yet. Try: movie [title] 00:10 opening scene)", file);
+        }
+        Ok(n) => {
+            for &b in &buf[..n] {
+                print_raw(b);
+            }
+            if buf[n - 1] != b'\n' {
+                println!();
+            }
+        }
+        Err(e) => vfs_err(e),
+    }
+}
+
 // protection commands (requirement 8) 
 fn cmd_whoami() {
     println!("{}", USER.get().name());
@@ -2885,6 +3011,7 @@ fn shell() -> ! {
     println!("Welcome to Tetra. Type 'help' for the list of commands.");
     println!();
 
+    let mut buf = [0u8; 128]; // the line being typed
     let mut buf = [0u8; 128]; // the line being typed
     let mut len = 0;
     prompt();
