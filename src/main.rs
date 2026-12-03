@@ -59,14 +59,6 @@ fn outw(port: u16, value: u16) {
     }
 }
 
-/// Write a 16-bit value to an I/O port (outb writes 8 bits, this writes 16).
-fn outw(port: u16, value: u16) {
-    unsafe {
-        asm!("out dx, ax", in("dx") port, in("ax") value,
-             options(nomem, nostack, preserves_flags));
-    }
-}
-
 /// Stop the CPU until the next interrupt arrives (saves power, never spins).
 fn halt() {
     unsafe { asm!("hlt", options(nomem, nostack)) };
@@ -965,54 +957,47 @@ extern "C" fn thread_start() -> ! {
     exit_current()
 }
 
-// --- history of finished threads -----------------------------------------------
-// A thread slot is reused (and wiped) when a new thread is created. Just before that,
-// the finished run is added to this table, one row per thread NAME, so 'threads' can
-// show how many times a thread ran and the total CPU time of all its runs.
+// --- log of finished threads --------------------------------------------------
+// A thread slot is reused (and wiped) when a new thread is created, so the live
+// table only holds the latest threads. Just before a slot is wiped, the finished
+// run is copied into this log, so 'threads' can still list it.
 
-const MAX_HISTORY: usize = 12;
+const MAX_RUNS: usize = 12; // the last 12 finished runs are kept
 
 #[derive(Clone, Copy)]
-struct History {
+struct Run {
+    tid: u32,
     name: &'static str,
-    runs: u32,         // how many times a thread with this name has finished
-    cpu_tsc: u64,      // CPU cycles of all those runs added together
-    peak_stack: usize, // deepest stack use seen in any of those runs
-    last_tid: u32,     // id of the most recent run
+    cpu_tsc: u64,
+    peak_stack: usize,
 }
 
-const EMPTY_HISTORY: History = History { name: "-", runs: 0, cpu_tsc: 0, peak_stack: 0, last_tid: 0 };
+const EMPTY_RUN: Run = Run { tid: 0, name: "-", cpu_tsc: 0, peak_stack: 0 };
 
-struct HistoryTable {
-    rows: [History; MAX_HISTORY],
+struct RunLog {
+    rows: [Run; MAX_RUNS],
     count: usize,
+    dropped: u32, // runs that no longer fit (the oldest ones are forgotten)
 }
 
-static HISTORY: Global<HistoryTable> = Global::new(HistoryTable { rows: [EMPTY_HISTORY; MAX_HISTORY], count: 0 });
+static RUNLOG: Global<RunLog> = Global::new(RunLog { rows: [EMPTY_RUN; MAX_RUNS], count: 0, dropped: 0 });
 
-/// Move the finished thread in slot `id` into the history. Called right before
+/// Move the finished thread in slot `id` into the log. Called right before
 /// its slot is wiped (reap_terminated / spawn), so no run disappears unseen.
 fn record_history(id: usize) {
     without_interrupts(|| {
         let t = SCHED.get().threads[id];
-        let peak = stack_peak(id);
-        let h = HISTORY.get();
-        let idx = match (0..h.count).find(|&i| h.rows[i].name == t.name) {
-            Some(i) => i,
-            None => {
-                if h.count == MAX_HISTORY {
-                    return; // history is full: forget this run (very unlikely)
-                }
-                h.rows[h.count] = History { name: t.name, runs: 0, cpu_tsc: 0, peak_stack: 0, last_tid: 0 };
-                h.count += 1;
-                h.count - 1
+        let run = Run { tid: t.tid, name: t.name, cpu_tsc: t.cpu_tsc, peak_stack: stack_peak(id) };
+        let log = RUNLOG.get();
+        if log.count == MAX_RUNS {
+            for i in 1..MAX_RUNS {
+                log.rows[i - 1] = log.rows[i]; // forget the oldest run
             }
-        };
-        let row = &mut h.rows[idx];
-        row.runs += 1;
-        row.cpu_tsc += t.cpu_tsc;
-        row.peak_stack = row.peak_stack.max(peak);
-        row.last_tid = t.tid;
+            log.count -= 1;
+            log.dropped += 1;
+        }
+        log.rows[log.count] = run;
+        log.count += 1;
     });
 }
 
@@ -1037,7 +1022,6 @@ fn spawn(name: &'static str, entry: fn()) -> Option<usize> {
         let (cs, ss) = segment_selectors();
 
         let stack_top = STACKS.get()[id].0.as_ptr() as u64 + STACK_SIZE as u64;
-        STACKS.get()[id].0.fill(0); // clean stack, so stack_peak() measures only this thread
         STACKS.get()[id].0.fill(0); // clean stack, so stack_peak() measures only this thread
         let frame = stack_top - FRAME_BYTES;
         let words = frame as *mut u64;
@@ -1308,14 +1292,11 @@ fn hog(label: &'static str, color: u8, kind: u8, limit: u64) {
 
 fn hog_a() {
     hog("A", 0x0B, 0, WORK_A); // counts primes
-    hog("A", 0x0B, 0, WORK_A); // counts primes
 }
 fn hog_b() {
     hog("B", 0x0E, 1, WORK_B); // adds up squares
-    hog("B", 0x0E, 1, WORK_B); // adds up squares
 }
 fn hog_c() {
-    hog("C", 0x0A, 2, WORK_C); // longest Collatz chain
     hog("C", 0x0A, 2, WORK_C); // longest Collatz chain
 }
 
@@ -2282,44 +2263,30 @@ fn cmd_threads_since(first: u32) {
 
 fn threads_table(from_tid: u32) {
     // copy everything we need in one go, so the numbers belong together
-    let (threads, cur, run_since, now_c, hist) = without_interrupts(|| {
+    let (threads, cur, run_since, now_c, log) = without_interrupts(|| {
         let s = SCHED.get();
-        let h = HISTORY.get();
-        (s.threads, s.current, s.run_since, rdtsc(), HistoryTable { rows: h.rows, count: h.count })
+        let l = RUNLOG.get();
+        (s.threads, s.current, s.run_since, rdtsc(), RunLog { rows: l.rows, count: l.count, dropped: l.dropped })
     });
-    let mut consumed = [false; MAX_HISTORY];
 
-    // one row per thread NAME: (id, name, state, runs, cycles, peak stack, stack size, heap)
-    let mut rows: [(u32, &str, &str, u32, u64, usize, usize, usize); MAX_HISTORY + MAX_THREADS] =
-        [(0, "-", "", 0, 0, 0, 0, 0); MAX_HISTORY + MAX_THREADS];
+    // one row per thread ever created: (tid, name, state, cycles, peak stack, stack size, heap)
+    let mut rows: [(u32, &str, &str, u64, usize, usize, usize); MAX_RUNS + MAX_THREADS] =
+        [(0, "-", "", 0, 0, 0, 0); MAX_RUNS + MAX_THREADS];
     let mut n = 0;
-    for (i, t) in threads.iter().enumerate() {
-        if t.state == State::Free {
-            continue;
-        }
-        // the running thread has used the CPU since the last switch too
-        let mut cycles = t.cpu_tsc + if i == cur && t.state == State::Running { now_c - run_since } else { 0 };
-        let (mut runs, mut peak) = (1u32, stack_peak(i));
-        // earlier runs of the same name are added to this row
-        if let Some(k) = (0..hist.count).find(|&k| !consumed[k] && hist.rows[k].name == t.name) {
-            consumed[k] = true;
-            runs += hist.rows[k].runs;
-            cycles += hist.rows[k].cpu_tsc;
-            peak = peak.max(hist.rows[k].peak_stack);
-        }
-        let size = if i == 0 { BOOT_STACK_SIZE } else { STACK_SIZE };
-        rows[n] = (t.tid, t.name, t.state.name(), runs, cycles, peak, size, heap_held_by(i));
+    for r in log.rows[..log.count].iter() {
+        rows[n] = (r.tid, r.name, "TERMINATED", r.cpu_tsc, r.peak_stack, STACK_SIZE, 0);
         n += 1;
     }
-    // names whose slot was reused: shown with the id of their latest run
-    for k in 0..hist.count {
-        if !consumed[k] {
-            let r = hist.rows[k];
-            rows[n] = (r.last_tid, r.name, "TERMINATED", r.runs, r.cpu_tsc, r.peak_stack, STACK_SIZE, 0);
+    for (i, t) in threads.iter().enumerate() {
+        if t.state != State::Free {
+            // the running thread has used the CPU since the last switch too
+            let cycles = t.cpu_tsc + if i == cur && t.state == State::Running { now_c - run_since } else { 0 };
+            let size = if i == 0 { BOOT_STACK_SIZE } else { STACK_SIZE };
+            rows[n] = (t.tid, t.name, t.state.name(), cycles, stack_peak(i), size, heap_held_by(i));
             n += 1;
         }
     }
-    // oldest id first (insertion sort)
+    // oldest thread first (insertion sort on the id)
     for i in 1..n {
         let mut j = i;
         while j > 0 && rows[j - 1].0 > rows[j].0 {
@@ -2328,21 +2295,15 @@ fn threads_table(from_tid: u32) {
         }
     }
 
-    println!("ID  NAME      STATE        RUNS     CPU TIME   STACK peak / size       HEAP");
-    for r in rows[..n].iter().filter(|r| r.0 == 0 || r.0 >= from_tid) {
-        let c = cycles_to_centi_ms(r.4);
-        println!(
-            "{:<3} {:<9} {:<12} {:>4} {:>6}.{:02} ms   {:>6} B / {:>7} B   {:>5} B",
-            r.0, r.1, r.2, r.3, c / 100, c % 100, r.5, r.6, r.7
-        );
+    if from_tid == 0 && log.dropped > 0 {
+        println!("({} older finished threads are no longer listed)", log.dropped);
     }
-
-    println!("ID  NAME      STATE        RUNS     CPU TIME   STACK peak / size       HEAP");
+    println!("ID  NAME      STATE            CPU TIME   STACK peak / size       HEAP");
     for r in rows[..n].iter().filter(|r| r.0 == 0 || r.0 >= from_tid) {
-        let c = cycles_to_centi_ms(r.4);
+        let c = cycles_to_centi_ms(r.3);
         println!(
-            "{:<3} {:<9} {:<12} {:>4} {:>6}.{:02} ms   {:>6} B / {:>7} B   {:>5} B",
-            r.0, r.1, r.2, r.3, c / 100, c % 100, r.5, r.6, r.7
+            "{:<3} {:<9} {:<12} {:>6}.{:02} ms   {:>6} B / {:>7} B   {:>5} B",
+            r.0, r.1, r.2, c / 100, c % 100, r.4, r.5, r.6
         );
     }
 }
@@ -2767,111 +2728,6 @@ fn cmd_lmovie(name: &str) {
     }
 }
 
-// --- jurnal film: movie / lmovie ---------------------------------------------
-
-const MOVIE_FILE: &str = "movie.txt";
-
-/// Waktu valid: angka dipisah ':' , contoh 11:20, 5:07, 01:45:30
-fn valid_time(t: &str) -> bool {
-    let b = t.as_bytes();
-    if b.len() < 3 || !b[0].is_ascii_digit() || !b[b.len() - 1].is_ascii_digit() {
-        return false;
-    }
-    let mut colons = 0;
-    for i in 0..b.len() {
-        if b[i] == b':' {
-            colons += 1;
-            if b[i - 1] == b':' {
-                return false; // "::" tidak boleh
-            }
-        } else if !b[i].is_ascii_digit() {
-            return false;
-        }
-    }
-    colons == 1 || colons == 2
-}
-
-/// movie [judul] <waktu> <adegan>  -> tambah satu baris catatan baru
-fn cmd_movie(rest: &str) {
-    // kata pertama berformat waktu? berarti tanpa judul -> pakai movie.txt
-    let (first, after) = match rest.split_once(' ') {
-        Some((f, a)) => (f, a.trim()),
-        None => (rest, ""),
-    };
-    let (file, args) = if valid_time(first) { (MOVIE_FILE, rest) } else { (first, after) };
-
-    let (time, scene) = match args.split_once(' ') {
-        Some((t, s)) => (t, s.trim()),
-        None => (args, ""),
-    };
-    if !valid_time(time) || scene.is_empty() {
-        println!("Usage: movie [title] <time> <scene>   e.g. movie inception 11:20 Adegan berantem");
-        return;
-    }
-
-    // susun satu baris: "<waktu> <adegan>\n"
-    let mut line = [0u8; 140];
-    let mut n = 0;
-    for &b in time.as_bytes().iter().chain(b" ").chain(scene.as_bytes()).chain(b"\n") {
-        if n < line.len() {
-            line[n] = b;
-            n += 1;
-        }
-    }
-
-    // baca isi berkas: sekaligus cek apakah berkasnya ada
-    let mut tmp = [0u8; vfs::FILE_MAX];
-    let needs_nl = match vfs::read(file, &mut tmp) {
-        Ok(len) if len > 0 => tmp[len - 1] != b'\n',
-        Ok(_) => false,
-        // movie.txt (tanpa judul) tetap dibuat otomatis
-        Err(vfs::Error::NotFound) if file == MOVIE_FILE => {
-            if let Err(e) = vfs::create(file) {
-                vfs_err(e);
-                return;
-            }
-            false
-        }
-        // berkas berjudul harus dibuat dulu dengan touch
-        Err(vfs::Error::NotFound) => {
-            cprintln!(0x0C, "Error: no note file '{}'. Create it first: touch {}", file, file);
-            return;
-        }
-        Err(e) => {
-            vfs_err(e);
-            return;
-        }
-    };
-    if needs_nl {
-        let _ = vfs::write(file, b"\n", true);
-    }
-
-    match vfs::write(file, &line[..n], true) {
-        Ok(total) => println!("Noted in '{}': {} {}  ({} bytes)", file, time, scene, total),
-        Err(e) => vfs_err(e),
-    }
-}
-
-/// lmovie [judul] -> tampilkan semua catatan
-fn cmd_lmovie(name: &str) {
-    let file = if name.is_empty() { MOVIE_FILE } else { name };
-    let mut buf = [0u8; vfs::FILE_MAX];
-    match vfs::read(file, &mut buf) {
-        Ok(0) | Err(vfs::Error::NotFound) => {
-            println!("(no notes in '{}' yet. Try: movie [title] 00:10 opening scene)", file);
-        }
-        Ok(n) => {
-            for &b in &buf[..n] {
-                print_raw(b);
-            }
-            if buf[n - 1] != b'\n' {
-                println!();
-            }
-        }
-        Err(e) => vfs_err(e),
-    }
-}
-
 // protection commands (requirement 8) 
 fn cmd_whoami() {
     println!("{}", USER.get().name());
@@ -3011,7 +2867,6 @@ fn shell() -> ! {
     println!("Welcome to Tetra. Type 'help' for the list of commands.");
     println!();
 
-    let mut buf = [0u8; 128]; // the line being typed
     let mut buf = [0u8; 128]; // the line being typed
     let mut len = 0;
     prompt();
