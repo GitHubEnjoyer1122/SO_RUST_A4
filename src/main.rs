@@ -2644,24 +2644,48 @@ fn cmd_vfstest() {
 
 const MOVIE_FILE: &str = "movie.txt";
 
-/// Waktu valid: angka dipisah ':' , contoh 11:20, 5:07, 01:45:30
+/// Waktu valid: [jam:]menit:detik, contoh 11:20, 5:07, 1:45:30.
+/// Detik (dan menit pada format jam:menit:detik) harus 2 digit dan 00-59.
 fn valid_time(t: &str) -> bool {
-    let b = t.as_bytes();
-    if b.len() < 3 || !b[0].is_ascii_digit() || !b[b.len() - 1].is_ascii_digit() {
-        return false;
+    // pecah di ':' menjadi bagian-bagian (tanpa alokasi memori)
+    let mut parts = [""; 3];
+    let mut n = 0;
+    for p in t.split(':') {
+        if n == 3 {
+            return false; // lebih dari 3 bagian
+        }
+        parts[n] = p;
+        n += 1;
     }
-    let mut colons = 0;
-    for i in 0..b.len() {
-        if b[i] == b':' {
-            colons += 1;
-            if b[i - 1] == b':' {
-                return false; // "::" tidak boleh
-            }
-        } else if !b[i].is_ascii_digit() {
+    if n < 2 {
+        return false; // harus ada minimal satu ':'
+    }
+    // semua bagian hanya boleh berisi angka dan tidak boleh kosong
+    for p in &parts[..n] {
+        if p.is_empty() || !p.bytes().all(|c| c.is_ascii_digit()) {
             return false;
         }
     }
-    colons == 1 || colons == 2
+    // bagian pertama (jam, atau menit pada format mm:ss): 1 sampai 3 digit
+    if parts[0].len() > 3 {
+        return false;
+    }
+    // bagian sisanya (menit dan detik): tepat 2 digit dan nilainya 00-59
+    for p in &parts[1..n] {
+        if p.len() != 2 {
+            return false;
+        }
+        let v = (p.as_bytes()[0] - b'0') * 10 + (p.as_bytes()[1] - b'0');
+        if v > 59 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Terlihat seperti waktu (hanya angka dan ':', ada ':') walau nilainya salah, mis. 12:90
+fn looks_like_time(t: &str) -> bool {
+    t.contains(':') && t.bytes().all(|c| c.is_ascii_digit() || c == b':')
 }
 
 /// movie [judul] <waktu> <adegan>  -> tambah satu baris catatan baru
@@ -2671,12 +2695,20 @@ fn cmd_movie(rest: &str) {
         Some((f, a)) => (f, a.trim()),
         None => (rest, ""),
     };
+    if looks_like_time(first) && !valid_time(first) {
+        cprintln!(0x0C, "Error: invalid time '{}' (format [h:]mm:ss, seconds 00-59, e.g. 11:20)", first);
+        return;
+    }
     let (file, args) = if valid_time(first) { (MOVIE_FILE, rest) } else { (first, after) };
 
     let (time, scene) = match args.split_once(' ') {
         Some((t, s)) => (t, s.trim()),
         None => (args, ""),
     };
+    if looks_like_time(time) && !valid_time(time) {
+        cprintln!(0x0C, "Error: invalid time '{}' (format [h:]mm:ss, seconds 00-59, e.g. 11:20)", time);
+        return;
+    }
     if !valid_time(time) || scene.is_empty() {
         println!("Usage: movie [title] <time> <scene>   e.g. movie inception 11:20 Adegan berantem");
         return;
